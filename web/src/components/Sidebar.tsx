@@ -30,6 +30,8 @@ import { countGroupTasks, isVisibleTask, listPinned, listRecent, sortGroups, tas
 import { filterTasks, hasFilter, describeFilter, type TaskFilterState } from '../sidebar-filter';
 import { computeSectionFlag, idsForFlag, resolveSectionFlagDisplay } from '../sidebar-flags';
 import { SectionStatusFlag } from './SectionStatusFlag';
+import { TaskHoverCard } from './TaskHoverCard';
+import { HOVER_CARD_DELAY_MS, buildHoverCard } from '../task-hover-card';
 import {
   collectSelectableIds,
   filterEffectiveSelection,
@@ -166,6 +168,45 @@ export function Sidebar({
     [state.projects, sidebar.groupSortMode],
   );
   const [filterOpen, setFilterOpen] = useState(false);
+  /**
+   * Hover card state (docs §3.13): one card at a time, keyed by task id, positioned from the row's
+   * own rect so it never drifts from what the pointer is on.
+   */
+  const [hoverCard, setHoverCard] = useState<{ id: string; top: number; left: number } | null>(null);
+  const hoverTimer = useRef<number | null>(null);
+
+  const clearHoverTimer = () => {
+    if (hoverTimer.current !== null) {
+      window.clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+    }
+  };
+
+  /** Arm the card after the tooltip delay; cancelled by any pointer-out. */
+  const scheduleHoverCard = (session: Session, element: HTMLElement) => {
+    clearHoverTimer();
+    hoverTimer.current = window.setTimeout(() => {
+      const rect = element.getBoundingClientRect();
+      setHoverCard({ id: session.id, top: rect.bottom + 6, left: rect.left });
+    }, HOVER_CARD_DELAY_MS);
+  };
+
+  const hideHoverCard = () => {
+    clearHoverTimer();
+    setHoverCard(null);
+  };
+
+  // A card must not survive the row it describes: scrolling, resizing, or leaving the sidebar all
+  // invalidate its position. Cheaper and more reliable than tracking each case.
+  useEffect(() => {
+    if (!hoverCard) return;
+    window.addEventListener('scroll', hideHoverCard, true);
+    window.addEventListener('resize', hideHoverCard);
+    return () => {
+      window.removeEventListener('scroll', hideHoverCard, true);
+      window.removeEventListener('resize', hideHoverCard);
+    };
+  }, [hoverCard]);
   const filterAnchorRef = useRef<HTMLDivElement | null>(null);
 
   // Batch selection (docs §3.11). `null` means the mode is off; a Set (even empty) means it is on.
@@ -176,6 +217,9 @@ export function Sidebar({
   const batchAbortRef = useRef<AbortController | null>(null);
   const sessionsById = useMemo(() => new Map(state.sessions.map((s) => [s.id, s])), [state.sessions]);
   const projectById = useMemo(() => new Map(state.projects.map((p) => [p.id, p])), [state.projects]);
+  /** The task the hover card describes, resolved live so it never shows a stale title. */
+  const hoverSession = hoverCard ? sessionsById.get(hoverCard.id) : undefined;
+  const hoverGroupName = hoverSession?.projectId ? projectById.get(hoverSession.projectId)?.name ?? null : null;
   const filterActive = hasFilter(filter);
   const recentTasks = useMemo(
     () => filterTasks(listRecent(state.sessions, sidebar), filter),
@@ -425,6 +469,8 @@ export function Sidebar({
           event.preventDefault();
           onMoveSession(session);
         }}
+        onPointerEnter={(event) => scheduleHoverCard(session, event.currentTarget)}
+        onPointerLeave={hideHoverCard}
       >
         <button type="button" className="session-main" onClick={() => onSelectSession(session.id)} title={session.title}>
           {running ? (
@@ -1214,6 +1260,22 @@ export function Sidebar({
           </button>
         )}
       </div>
+
+      {/*
+        Hover card lives at the sidebar root, not inside the row: rows are `overflow: hidden` and
+        the card is 272px wide, so nesting it would clip it. `position: fixed` from the row's rect
+        keeps it visually attached without inheriting the row's stacking context.
+      */}
+      {hoverCard && hoverSession ? (
+        <div
+          className="task-hover-anchor"
+          style={{ top: hoverCard.top, left: hoverCard.left }}
+          onMouseEnter={clearHoverTimer}
+          onMouseLeave={hideHoverCard}
+        >
+          <TaskHoverCard model={buildHoverCard(hoverSession, { groupName: hoverGroupName })} />
+        </div>
+      ) : null}
     </aside>
   );
 }

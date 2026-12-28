@@ -375,6 +375,22 @@ test('API worktrees: create at send time, group ownership, fallback and delete',
     const count = await api(base, 'GET', `/api/worktrees/count?cwd=${encodeURIComponent(repo)}`);
     assert.equal(count.data.limit, 50);
     assert.equal(typeof count.data.count, 'number');
+
+    // ---- the cleanup switch accepts ?deleteWorktree=1, not just "true" ----
+    // A query flag written as `=1` is what any shell script produces; treating only 'true' as
+    // opt-in made cleanup silently skip and report `worktreeDeleted: false` with no error, which
+    // reads exactly like a successful cleanup. The frontend sends a body, so this is the
+    // CLI/scripting path — but it must behave the same.
+    const withTree3 = await api(base, 'POST', '/api/sessions', {
+      projectId: project.id,
+      harnessId: 'mock',
+      worktree: { enabled: true, baseBranch: 'main' },
+    });
+    const wt3 = withTree3.data.session;
+    createdPaths.push(wt3.worktree.worktreePath);
+    const oneFlag = await api(base, 'DELETE', `/api/sessions/${wt3.id}?deleteWorktree=1`);
+    assert.equal(oneFlag.data.worktreeDeleted, true, '?deleteWorktree=1 must opt in');
+    assert.equal(fs.existsSync(wt3.worktree.worktreePath), false);
   } finally {
     for (const dir of createdPaths) {
       try {

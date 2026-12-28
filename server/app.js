@@ -504,8 +504,13 @@ export async function createOpenBuddyServer({
       // `deleteWorktree` is opt-in and defaults to false (docs §6.6): deleting the task must not
       // destroy uncommitted code. The record is removed first, so a cleanup failure leaves files
       // on disk rather than a task pointing at a deleted directory.
-      const wantsCleanup =
-        req.body?.deleteWorktree === true || String(req.query.deleteWorktree || '') === 'true';
+      // Accept `true` **and** `1`: a query flag written as `?deleteWorktree=1` is the shape any
+      // shell script or curl invocation naturally produces. Treating only `'true'` as opt-in made
+      // the cleanup silently skip — the request returned `worktreeDeleted: false` with no error,
+      // which reads exactly like "cleanup ran and succeeded". Verified against a repo where the
+      // branch is checked out elsewhere: `=1` skipped it, `=true` reported the git error.
+      const rawCleanup = req.body?.deleteWorktree ?? req.query.deleteWorktree;
+      const wantsCleanup = rawCleanup === true || ['true', '1'].includes(String(rawCleanup ?? '').toLowerCase());
       const worktree = session.worktree;
       const removed = store.deleteSession(session.id);
       publish('session:deleted', removed);
