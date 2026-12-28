@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   Copy,
@@ -21,6 +21,7 @@ import { projectColor } from '../format';
 import { BrandMark } from './BrandMark';
 import { kernelShortLabel } from './Kernel';
 import { countGroupTasks, isVisibleTask, listPinned, listRecent, sortGroups, tasksOfGroup } from '../sidebar-sections';
+import { edgePosition, pinnedKey, type DragPayload, type DropContext, type DropTarget } from '../sidebar-drag';
 
 /** Groups show a bounded slice first; the rest sits behind "显示更多" (docs §3.8). */
 const GROUP_PREVIEW_COUNT = 5;
@@ -52,6 +53,7 @@ interface SidebarProps {
   onTogglePinSession: (session: Session) => void;
   onSetGroupSortMode: (mode: GroupSortMode) => void;
   onSetHideOtherInRecent: (hidden: boolean) => void;
+  onDrop: (payload: DragPayload, target: DropTarget, ctx: DropContext) => void;
 }
 
 export function Sidebar({
@@ -75,6 +77,7 @@ export function Sidebar({
   onTogglePinSession,
   onSetGroupSortMode,
   onSetHideOtherInRecent,
+  onDrop,
 }: SidebarProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
@@ -82,6 +85,13 @@ export function Sidebar({
   const [menuProject, setMenuProject] = useState<string | null>(null);
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [recentMenuOpen, setRecentMenuOpen] = useState(false);
+
+  // Drag state. `drag` drives the "lifted" styling, `dropTarget` drives the 2px indicator.
+  const [drag, setDrag] = useState<DragPayload | null>(null);
+  const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
+  // A native drag only fires `dragstart` after a few pixels of movement; without this the plain
+  // mousedown-then-click on a row would look like a drag to any handler that reads `drag` early.
+  const dragRef = useRef<DragPayload | null>(null);
 
   const sidebar = state.settings.sidebar;
 
@@ -140,15 +150,60 @@ export function Sidebar({
     setCollapsedGroups(next);
   };
 
+  /** Everything `resolveDrop` needs to turn a gesture into a mutation. */
+  const dropContext = (payload: DragPayload): DropContext => {
+    const session = payload.kind === 'task' ? sessionsById.get(payload.id) : undefined;
+    const project = payload.kind === 'group' ? projectById.get(payload.id) : undefined;
+    return {
+      groupOrder: projects.map((p) => p.id),
+      pinnedKeys: pinnedEntries.map((entry) => entry.key),
+      groupSortMode: sidebar.groupSortMode,
+      taskProjectId: session ? session.projectId : undefined,
+      isPinned: payload.kind === 'task' ? Boolean(session?.pinned) : Boolean(project?.pinned),
+    };
+  };
+
+  const finishDrag = () => {
+    dragRef.current = null;
+    setDrag(null);
+    setDropTarget(null);
+  };
+
+  const commitDrop = (target: DropTarget) => {
+    const payload = dragRef.current;
+    finishDrag();
+    if (!payload) return;
+    onDrop(payload, target, dropContext(payload));
+  };
+
+  /** `true` when this row is the one currently being dragged (drives the lifted style). */
+  const isDragging = (kind: DragPayload['kind'], id: string) => drag?.kind === kind && drag.id === id;
+
+  const startDrag = (payload: DragPayload) => (event: React.DragEvent) => {
+    dragRef.current = payload;
+    setDrag(payload);
+    // Firefox refuses to start a drag without payload data.
+    event.dataTransfer.setData('text/plain', `${payload.kind}:${payload.id}`);
+    event.dataTransfer.effectAllowed = 'move';
+  };
+
   /** Task row, shared by every section so hover/active/running states stay identical. */
   const renderTaskRow = (session: Session, { pinnedSlot = false }: { pinnedSlot?: boolean } = {}) => {
     const running = Boolean(state.activeRuns[session.id]);
     const harness = state.harnesses.find((h) => h.id === session.harnessId);
     const active = activeSessionId === session.id;
-    return (
+    const key = pinnedKey('task', session.id);
+    const isDropTarget = dropTarget?.type === 'pinned-edge' && dropTarget.key === key;
+
+    const row = (
       <div
         key={session.id}
-        className={`session-row ${active ? 'active' : ''} ${running ? 'is-running' : ''}`}
+        className={`session-row ${active ? 'active' : ''} ${running ? 'is-running' : ''} ${
+          isDragging('task', session.id) ? 'is-dragging' : ''
+        }`}
+        draggable
+        onDragStart={startDrag({ kind: 'task', id: session.id })}
+        onDragEnd={finishDrag}
         onContextMenu={(event) => {
           event.preventDefault();
           onMoveSession(session);
@@ -201,6 +256,39 @@ export function Sidebar({
         </button>
       </div>
     );
+
+    // Inside the pinned section each row doubles as an insertion point for pinned re-ordering.
+    if (!pinnedSlot) return row;
+    return (
+      <div
+        key={`pin-wrap-${session.id}`}
+        className={`drop-wrap ${isDropTarget ? `drop-${(dropTarget as { position: string }).position}` : ''}`}
+        onDragOver={(event) => {
+          if (!dragRef.current) return;
+          event.preventDefault();
+          // Must not bubble: the section-level handler would overwrite this finer target and
+          // pinned re-ordering would silently degrade to "already pinned, do nothing".
+          event.stopPropagation();
+          event.dataTransfer.dropEffect = 'move';
+          const rect = event.currentTarget.getBoundingClientRect();
+          setDropTarget({ type: 'pinned-edge', key, position: edgePosition(rect, event.clientY) });
+        }}
+        onDragLeave={(event) => {
+          if (event.relatedTarget && event.currentTarget.contains(event.relatedTarget as Node)) return;
+          setDropTarget((prev) => (prev?.type === 'pinned-edge' && prev.key === key ? null : prev));
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          // Read the position from this event, not from state: the last `dragover` may have been
+          // for a different row, and React state would lag behind the actual drop point.
+          const rect = event.currentTarget.getBoundingClientRect();
+          commitDrop({ type: 'pinned-edge', key, position: edgePosition(rect, event.clientY) });
+        }}
+      >
+        {row}
+      </div>
+    );
   };
 
   /** Group row plus its task list. Reused inside the pinned section too. */
@@ -215,173 +303,284 @@ export function Sidebar({
     const expanded = Boolean(expandedPreview[project.id]);
     const visible = expanded ? tasks : tasks.slice(0, GROUP_PREVIEW_COUNT);
     const hiddenCount = tasks.length - visible.length;
+    const key = pinnedKey('group', project.id);
 
-    return (
+    const dragging = drag?.kind === 'group' && drag.id === project.id;
+    const edgeTarget = inPinned && dropTarget?.type === 'pinned-edge' && dropTarget.key === key ? dropTarget.position : null;
+    const bodyTarget = !inPinned && dropTarget?.type === 'group-body' && dropTarget.projectId === project.id;
+    const groupEdge =
+      !inPinned && dropTarget?.type === 'group-edge' && dropTarget.projectId === project.id
+        ? dropTarget.position
+        : null;
+
+    const head = (
+      <div className="project-head">
+        <button
+          type="button"
+          className="project-main"
+          onClick={() => {
+            // In the pinned section the row is a shortcut: it scrolls to the group's real
+            // place (and expands it) rather than toggling a duplicate task list.
+            if (inPinned) {
+              setCollapsedGroups((prev) => ({ ...prev, [project.id]: false }));
+              document
+                .querySelector(`[data-group-id="${project.id}"]`)
+                ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+              return;
+            }
+            toggleGroup(project.id);
+          }}
+          aria-expanded={inPinned ? undefined : !isCollapsed}
+          title={project.path}
+          draggable
+          onDragStart={startDrag({ kind: 'group', id: project.id })}
+          onDragEnd={finishDrag}
+        >
+          <ChevronDown
+            size={14}
+            className={`proj-chevron ${isCollapsed ? 'collapsed' : ''} ${inPinned ? 'is-hidden' : ''}`}
+          />
+          <span className="project-folder" style={{ background: projectColor(project.id) }}>
+            <Folder size={13} strokeWidth={2.2} />
+          </span>
+          <span className="project-name">{project.name}</span>
+          <span className="project-count">{total}</span>
+        </button>
+        <div className="project-actions project-menu-anchor">
+          <button
+            type="button"
+            className="proj-action plus"
+            onClick={() => handlePlus(project.id)}
+            title="新建任务"
+            aria-label={`在 ${project.name} 新建任务`}
+          >
+            <Plus size={17} strokeWidth={2.5} />
+          </button>
+          <button
+            type="button"
+            className="proj-action"
+            onClick={() => setMenuProject(menuProject === project.id ? null : project.id)}
+            title="分组操作"
+            aria-label={`${project.name} 分组操作`}
+          >
+            <MoreHorizontal size={16} />
+          </button>
+          {menuProject === project.id ? (
+            <div className="project-menu" role="menu">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuProject(null);
+                  handlePlus(project.id);
+                }}
+              >
+                <Plus size={14} /> 新建任务
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuProject(null);
+                  onEditProject(project);
+                }}
+              >
+                <Settings2 size={14} /> 编辑分组
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuProject(null);
+                  onRenameProject(project);
+                }}
+              >
+                <Pencil size={14} /> 重命名
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuProject(null);
+                  onCopyPath(project);
+                }}
+              >
+                <Copy size={14} /> 复制路径
+              </button>
+              <div className="menu-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuProject(null);
+                  onTogglePinProject(project);
+                }}
+              >
+                {project.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+                {project.pinned ? '取消置顶' : '置顶'}
+              </button>
+              <div className="menu-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="danger"
+                onClick={() => {
+                  setMenuProject(null);
+                  onDeleteProject(project);
+                }}
+              >
+                <Trash2 size={14} /> 移除分组
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+
+    const body = !isCollapsed ? (
+      <div
+        className={`project-sessions ${bodyTarget ? 'drop-into' : ''}`}
+        onDragOver={(event) => {
+          if (!dragRef.current || dragRef.current.kind !== 'task') return;
+          event.preventDefault();
+          // Keep the finer group edge / pinned row target from being replaced by the whole body.
+          event.stopPropagation();
+          event.dataTransfer.dropEffect = 'move';
+          setDropTarget({ type: 'group-body', projectId: project.id });
+        }}
+        onDragLeave={(event) => {
+          // Ignore bubbling from child rows, otherwise the highlight flickers on every move.
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+          setDropTarget((prev) => (prev?.type === 'group-body' && prev.projectId === project.id ? null : prev));
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          commitDrop({ type: 'group-body', projectId: project.id });
+        }}
+      >
+        {hasDraft ? (
+          <div className={`session-row draft ${draftActive ? 'active' : ''}`}>
+            <button type="button" className="session-main" onClick={onSelectDraft} title="新任务草稿">
+              <MessageSquarePlus size={14} className="draft-icon" />
+              <span className="session-title">新会话</span>
+              <span className="draft-badge">草稿</span>
+            </button>
+          </div>
+        ) : null}
+
+        {visible.map((session) => renderTaskRow(session))}
+
+        {hiddenCount > 0 ? (
+          <button
+            type="button"
+            className="project-empty-hint show-more"
+            onClick={() => setExpandedPreview((prev) => ({ ...prev, [project.id]: true }))}
+          >
+            显示更多（还有 {hiddenCount} 个）
+          </button>
+        ) : null}
+        {expanded && tasks.length > GROUP_PREVIEW_COUNT ? (
+          <button
+            type="button"
+            className="project-empty-hint show-more"
+            onClick={() => setExpandedPreview((prev) => ({ ...prev, [project.id]: false }))}
+          >
+            收起
+          </button>
+        ) : null}
+
+        {tasks.length === 0 && !hasDraft ? (
+          <button type="button" className="project-empty-hint" onClick={() => handlePlus(project.id)}>
+            <Plus size={13} /> 还没有任务，点击 + 开始
+          </button>
+        ) : null}
+      </div>
+    ) : null;
+
+    const block = (
       <section
-        className={`project-block ${inPinned ? 'in-pinned' : ''}`}
+        className={`project-block ${inPinned ? 'in-pinned' : ''} ${dragging ? 'is-dragging' : ''} ${
+          groupEdge ? `drop-${groupEdge}` : ''
+        } ${edgeTarget ? `drop-${edgeTarget}` : ''}`}
         key={`${inPinned ? 'pin-' : ''}${project.id}`}
         data-group-id={inPinned ? undefined : project.id}
       >
-        <div className="project-head">
-          <button
-            type="button"
-            className="project-main"
-            onClick={() => {
-              // In the pinned section the row is a shortcut: it scrolls to the group's real
-              // place (and expands it) rather than toggling a duplicate task list.
-              if (inPinned) {
-                setCollapsedGroups((prev) => ({ ...prev, [project.id]: false }));
-                document
-                  .querySelector(`[data-group-id="${project.id}"]`)
-                  ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-                return;
-              }
-              toggleGroup(project.id);
-            }}
-            aria-expanded={inPinned ? undefined : !isCollapsed}
-            title={project.path}
-          >
-            <ChevronDown
-              size={14}
-              className={`proj-chevron ${isCollapsed ? 'collapsed' : ''} ${inPinned ? 'is-hidden' : ''}`}
-            />
-            <span className="project-folder" style={{ background: projectColor(project.id) }}>
-              <Folder size={13} strokeWidth={2.2} />
-            </span>
-            <span className="project-name">{project.name}</span>
-            <span className="project-count">{total}</span>
-          </button>
-          <div className="project-actions project-menu-anchor">
-            <button
-              type="button"
-              className="proj-action plus"
-              onClick={() => handlePlus(project.id)}
-              title="新建任务"
-              aria-label={`在 ${project.name} 新建任务`}
-            >
-              <Plus size={17} strokeWidth={2.5} />
-            </button>
-            <button
-              type="button"
-              className="proj-action"
-              onClick={() => setMenuProject(menuProject === project.id ? null : project.id)}
-              title="分组操作"
-              aria-label={`${project.name} 分组操作`}
-            >
-              <MoreHorizontal size={16} />
-            </button>
-            {menuProject === project.id ? (
-              <div className="project-menu" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuProject(null);
-                    handlePlus(project.id);
-                  }}
-                >
-                  <Plus size={14} /> 新建任务
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuProject(null);
-                    onEditProject(project);
-                  }}
-                >
-                  <Settings2 size={14} /> 编辑分组
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuProject(null);
-                    onRenameProject(project);
-                  }}
-                >
-                  <Pencil size={14} /> 重命名
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuProject(null);
-                    onCopyPath(project);
-                  }}
-                >
-                  <Copy size={14} /> 复制路径
-                </button>
-                <div className="menu-sep" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuProject(null);
-                    onTogglePinProject(project);
-                  }}
-                >
-                  {project.pinned ? <PinOff size={14} /> : <Pin size={14} />}
-                  {project.pinned ? '取消置顶' : '置顶'}
-                </button>
-                <div className="menu-sep" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="danger"
-                  onClick={() => {
-                    setMenuProject(null);
-                    onDeleteProject(project);
-                  }}
-                >
-                  <Trash2 size={14} /> 移除分组
-                </button>
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        {!isCollapsed ? (
-          <div className="project-sessions">
-            {hasDraft ? (
-              <div className={`session-row draft ${draftActive ? 'active' : ''}`}>
-                <button type="button" className="session-main" onClick={onSelectDraft} title="新任务草稿">
-                  <MessageSquarePlus size={14} className="draft-icon" />
-                  <span className="session-title">新会话</span>
-                  <span className="draft-badge">草稿</span>
-                </button>
-              </div>
-            ) : null}
-
-            {visible.map((session) => renderTaskRow(session))}
-
-            {hiddenCount > 0 ? (
-              <button
-                type="button"
-                className="project-empty-hint show-more"
-                onClick={() => setExpandedPreview((prev) => ({ ...prev, [project.id]: true }))}
-              >
-                显示更多（还有 {hiddenCount} 个）
-              </button>
-            ) : null}
-            {expanded && tasks.length > GROUP_PREVIEW_COUNT ? (
-              <button
-                type="button"
-                className="project-empty-hint show-more"
-                onClick={() => setExpandedPreview((prev) => ({ ...prev, [project.id]: false }))}
-              >
-                收起
-              </button>
-            ) : null}
-
-            {tasks.length === 0 && !hasDraft ? (
-              <button type="button" className="project-empty-hint" onClick={() => handlePlus(project.id)}>
-                <Plus size={13} /> 还没有任务，点击 + 开始
-              </button>
-            ) : null}
-          </div>
-        ) : null}
+        {head}
+        {body}
       </section>
+    );
+
+    if (!inPinned) {
+      return (
+        <div
+          key={`wrap-${project.id}`}
+          className={`drop-wrap ${groupEdge ? `drop-${groupEdge}` : ''} ${bodyTarget ? 'drop-into' : ''}`}
+          onDragOver={(event) => {
+            const payload = dragRef.current;
+            if (!payload) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'move';
+            const rect = event.currentTarget.getBoundingClientRect();
+            if (payload.kind === 'group') {
+              setDropTarget({ type: 'group-edge', projectId: project.id, position: edgePosition(rect, event.clientY) });
+            } else {
+              // A collapsed group renders no body, so the row itself must accept the task —
+              // otherwise dropping onto a collapsed group would silently do nothing.
+              setDropTarget({ type: 'group-body', projectId: project.id });
+            }
+          }}
+          onDragLeave={(event) => {
+            // `relatedTarget` is the element the pointer moved into; leaving to a child of this
+            // wrapper would otherwise clear the indicator on every internal boundary crossing.
+            if (event.relatedTarget && event.currentTarget.contains(event.relatedTarget as Node)) return;
+            setDropTarget((prev) => {
+              if (prev?.type === 'group-edge' && prev.projectId === project.id) return null;
+              if (prev?.type === 'group-body' && prev.projectId === project.id) return null;
+              return prev;
+            });
+          }}
+          onDrop={(event) => {
+            event.preventDefault();
+            const payload = dragRef.current;
+            if (!payload) return;
+            if (payload.kind === 'group') {
+              // Derive the edge from this event: the stored state may belong to a different row.
+              const rect = event.currentTarget.getBoundingClientRect();
+              commitDrop({ type: 'group-edge', projectId: project.id, position: edgePosition(rect, event.clientY) });
+            } else {
+              commitDrop({ type: 'group-body', projectId: project.id });
+            }
+          }}
+        >
+          {block}
+        </div>
+      );
+    }
+
+    return (
+      <div
+        key={`pin-wrap-${project.id}`}
+        className={`drop-wrap ${edgeTarget ? `drop-${edgeTarget}` : ''}`}
+        onDragOver={(event) => {
+          if (!dragRef.current) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+          const rect = event.currentTarget.getBoundingClientRect();
+          setDropTarget({ type: 'pinned-edge', key, position: edgePosition(rect, event.clientY) });
+        }}
+        onDragLeave={(event) => {
+          if (event.relatedTarget && event.currentTarget.contains(event.relatedTarget as Node)) return;
+          setDropTarget((prev) => (prev?.type === 'pinned-edge' && prev.key === key ? null : prev));
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          const position = (dropTarget as { position?: 'before' | 'after' } | null)?.position || 'before';
+          commitDrop({ type: 'pinned-edge', key, position });
+        }}
+      >
+        {block}
+      </div>
     );
   };
 
@@ -507,11 +706,65 @@ export function Sidebar({
     );
   };
 
+  /**
+   * Zone-level drop handlers: the pinned section accepts anything, "recent" accepts tasks.
+   *
+   * Only the section *chrome* (head, padding, empty state) counts. The bodies of the pinned
+   * section and of individual groups register their own, more specific targets, so a pointer
+   * over a row must never be re-read as "the whole section" — that would make precise pinned
+   * re-ordering impossible.
+   */
+  const sectionDropProps = (key: SectionKey) => {
+    // The groups section is not a drop zone at all: dropping a task in the gap between two
+    // groups has no meaningful destination, and treating it as "pin" would be a surprise.
+    if (key === 'groups') return {};
+
+    const section = key as 'pinned' | 'recent';
+    /**
+     * "Recent" has no finer-grained targets: every task in it is already ungrouped, and its only
+     * action is "detach". So it must accept a drop anywhere — including directly on a row —
+     * otherwise dragging a grouped task down onto a visible recent task would do nothing.
+     *
+     * "Pinned" is the opposite: its rows register precise insertion points, so only the section
+     * chrome (head, padding, empty state) counts as "pin at the end".
+     */
+    const accepts = (target: EventTarget | null): boolean => {
+      if (section === 'recent') return true;
+      const element = target as Element | null;
+      if (!element) return false;
+      if (element.closest('.session-row, .project-block')) return false;
+      return Boolean(element.closest('.sidebar-section-head, .section-empty, .section-body'));
+    };
+
+    return {
+      onDragOver: (event: React.DragEvent) => {
+        if (!dragRef.current) return;
+        if (section === 'recent' && dragRef.current.kind === 'group') return;
+        if (!accepts(event.target)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        setDropTarget({ type: 'section', section });
+      },
+      onDragLeave: (event: React.DragEvent) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        setDropTarget((prev) => (prev?.type === 'section' && prev.section === section ? null : prev));
+      },
+      onDrop: (event: React.DragEvent) => {
+        if (!accepts(event.target)) return;
+        event.preventDefault();
+        commitDrop({ type: 'section', section });
+      },
+    };
+  };
+
   const renderBody = (key: SectionKey) => {
     if (key === 'pinned') {
-      if (pinnedEntries.length === 0) return <div className="section-empty">{SECTION_META.pinned.emptyHint}</div>;
+      const zoneActive = dropTarget?.type === 'section' && dropTarget.section === 'pinned';
+      if (pinnedEntries.length === 0) {
+        return <div className={`section-empty ${zoneActive ? 'drop-zone' : ''}`}>{SECTION_META.pinned.emptyHint}</div>;
+      }
       return (
-        <div className="section-body">
+        <div className={`section-body ${zoneActive ? 'drop-zone' : ''}`}>
           {pinnedEntries.map((entry) => {
             if (entry.kind === 'group') {
               const project = projectById.get(entry.id);
@@ -525,8 +778,15 @@ export function Sidebar({
     }
 
     if (key === 'recent') {
-      if (recentTasks.length === 0) return <div className="section-empty">{SECTION_META.recent.emptyHint}</div>;
-      return <div className="section-body">{recentTasks.map((session) => renderTaskRow(session))}</div>;
+      const zoneActive = dropTarget?.type === 'section' && dropTarget.section === 'recent';
+      if (recentTasks.length === 0) {
+        return <div className={`section-empty ${zoneActive ? 'drop-zone' : ''}`}>{SECTION_META.recent.emptyHint}</div>;
+      }
+      return (
+        <div className={`section-body ${zoneActive ? 'drop-zone' : ''}`}>
+          {recentTasks.map((session) => renderTaskRow(session))}
+        </div>
+      );
     }
 
     if (projects.length === 0) {
@@ -547,7 +807,7 @@ export function Sidebar({
   };
 
   return (
-    <aside className={`sidebar ${open ? 'open' : ''}`} aria-label="分组与任务">
+    <aside className={`sidebar ${open ? 'open' : ''} ${drag ? 'is-dragging-active' : ''}`} aria-label="分组与任务">
       <div className="sidebar-top">
         <div className="brand">
           <BrandMark size={32} />
@@ -569,7 +829,7 @@ export function Sidebar({
 
       <div className="sidebar-scroll">
         {sidebar.sectionOrder.map((key) => (
-          <div className={`sidebar-section section-${key}`} key={key}>
+          <div className={`sidebar-section section-${key}`} key={key} {...sectionDropProps(key)}>
             {renderSectionHead(key)}
             {collapsedSections[key] ? null : renderBody(key)}
           </div>

@@ -2,6 +2,7 @@ import type {
   ActiveRun,
   AppState,
   Message,
+  PinnedRef,
   Project,
   ServerEvent,
   Session,
@@ -234,6 +235,11 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
       const order = Array.isArray(evt.projects) ? (evt.projects as { id: string; sortOrder: number }[]) : [];
       if (order.length === 0) return prev;
       const byId = new Map(order.map((item) => [item.id, Number(item.sortOrder) || 0]));
+      // A group drag also flips the sort mode to manual; without this the sidebar would keep
+      // sorting by activity and the drag would appear to be undone.
+      const sidebar = evt.settings && typeof evt.settings === 'object'
+        ? (evt.settings as { sidebar?: SidebarSettings }).sidebar
+        : undefined;
       return {
         ...prev,
         projects: sortProjects(
@@ -242,6 +248,26 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
             return next === undefined ? p : { ...p, sortOrder: next };
           }),
         ),
+        settings: sidebar ? { ...prev.settings, sidebar } : prev.settings,
+      };
+    }
+    case 'pinned:changed': {
+      // The whole pinned sequence is renumbered server-side on every pin/reorder, so the client
+      // must adopt the payload wholesale instead of guessing local positions.
+      const projects = Array.isArray(evt.projects) ? (evt.projects as PinnedRef[]) : [];
+      const sessions = Array.isArray(evt.sessions) ? (evt.sessions as PinnedRef[]) : [];
+      const projectMap = new Map(projects.map((p) => [p.id, p]));
+      const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+      return {
+        ...prev,
+        projects: prev.projects.map((p) => {
+          const next = projectMap.get(p.id);
+          return next ? { ...p, pinned: next.pinned, pinOrder: next.pinOrder } : p;
+        }),
+        sessions: prev.sessions.map((s) => {
+          const next = sessionMap.get(s.id);
+          return next ? { ...s, pinned: next.pinned, pinOrder: next.pinOrder } : s;
+        }),
       };
     }
     case 'harnesses:updated': {

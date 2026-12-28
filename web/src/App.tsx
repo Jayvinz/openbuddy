@@ -3,6 +3,7 @@ import { AlertCircle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
 import { api } from './api';
 import { applyEvent } from './events';
 import { errorMessage } from './format';
+import { resolveDrop, type DragPayload, type DropContext, type DropTarget } from './sidebar-drag';
 import type { AppState, Draft, GroupSortMode, PanelTab, PanelTabKind, Project, ServerEvent, Session } from './types';
 import { BrandMark } from './components/BrandMark';
 import { ChatPanel } from './components/ChatPanel';
@@ -93,6 +94,8 @@ export default function App() {
   /** Set when the editor was opened from "save to new group": move the task on create. */
   const [pendingMoveSessionId, setPendingMoveSessionId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
+  /** Guide bubble shown when a group is dragged while sorted by activity (docs §3.6). */
+  const [sortGuideOpen, setSortGuideOpen] = useState(false);
   const [probing, setProbing] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -503,6 +506,88 @@ export default function App() {
     }
   };
 
+  // ---------- drag & drop (docs §3.3–3.6) ----------
+  /**
+   * Single entry point for every drag gesture. The *decision* lives in
+   * `sidebar-drag.ts#resolveDrop`; this only performs the resulting call, so the rules stay
+   * testable without a DOM.
+   */
+  const handleSidebarDrop = async (payload: DragPayload, target: DropTarget, ctx: DropContext) => {
+    const action = resolveDrop(payload, target, ctx);
+    try {
+      switch (action.type) {
+        case 'move-task': {
+          const res = await api.updateSession(action.sessionId, { projectId: action.projectId });
+          setState((prev) => (prev ? applyEvent(prev, { type: 'session:updated', session: res.session }) : prev));
+          const to = action.projectId ? state?.projects.find((p) => p.id === action.projectId) : null;
+          pushToast(to ? `已移至分组「${to.name}」` : '已移出分组，任务在「最近」中', 'success');
+          return;
+        }
+        case 'pin': {
+          if (action.kind === 'group') {
+            const res = await api.pinProject(action.id, true, action.beforeKey);
+            setState((prev) =>
+              prev
+                ? applyEvent(
+                    applyEvent(prev, { type: 'project:updated', project: res.project }),
+                    { type: 'pinned:changed', projects: res.projects, sessions: res.sessions },
+                  )
+                : prev,
+            );
+          } else {
+            const res = await api.pinSession(action.id, true, action.beforeKey);
+            setState((prev) =>
+              prev
+                ? applyEvent(
+                    applyEvent(prev, { type: 'session:updated', session: res.session }),
+                    { type: 'pinned:changed', projects: res.projects, sessions: res.sessions },
+                  )
+                : prev,
+            );
+          }
+          pushToast('已置顶', 'success');
+          return;
+        }
+        case 'reorder-groups': {
+          const res = await api.reorderProjects(action.order);
+          setState((prev) =>
+            prev
+              ? applyEvent(prev, { type: 'projects:reordered', projects: res.projects, settings: res.settings })
+              : prev,
+          );
+          return;
+        }
+        case 'reorder-pinned': {
+          const res = await api.reorderPinned(action.order);
+          setState((prev) =>
+            prev ? applyEvent(prev, { type: 'pinned:changed', projects: res.projects, sessions: res.sessions }) : prev,
+          );
+          return;
+        }
+        case 'blocked': {
+          // Silent refusal reads as a broken drag, so explain how to unlock it.
+          setSortGuideOpen(true);
+          return;
+        }
+        default:
+          return;
+      }
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  const applySortGuide = async () => {
+    setSortGuideOpen(false);
+    try {
+      const res = await api.updateSettings({ sidebar: { groupSortMode: 'manual' } });
+      setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
+      pushToast('已切换为手动排序，现在可以拖动分组调整顺序', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
   // ---------- sessions ----------
   const requestDeleteSession = (session: Session) => {
     setConfirm({
@@ -749,6 +834,7 @@ export default function App() {
         onTogglePinSession={(session) => void handleTogglePinSession(session)}
         onSetGroupSortMode={(mode) => void handleSetGroupSortMode(mode)}
         onSetHideOtherInRecent={(hidden) => void handleSetHideOtherInRecent(hidden)}
+        onDrop={(payload, target, ctx) => void handleSidebarDrop(payload, target, ctx)}
       />
       {sidebarOpen ? <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} aria-hidden="true" /> : null}
 
@@ -881,6 +967,22 @@ export default function App() {
           if (confirm) await confirm.action();
         }}
       />
+
+      {/* Explains why a group drag did nothing; a silent refusal reads as a broken drag. */}
+      {sortGuideOpen ? (
+        <div className="sort-guide" role="dialog" aria-label="切换为手动排序">
+          <div className="sort-guide-title">想拖动分组调整顺序？</div>
+          <p className="sort-guide-desc">当前按更新时间排序。切换为「手动排序」后，即可拖动分组调整顺序。</p>
+          <div className="sort-guide-actions">
+            <button type="button" className="btn-secondary" onClick={() => setSortGuideOpen(false)}>
+              暂不切换
+            </button>
+            <button type="button" className="btn-primary" onClick={() => void applySortGuide()}>
+              切换为手动排序
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className="toast-stack" aria-live="polite">
         {toasts.map((toast) => (

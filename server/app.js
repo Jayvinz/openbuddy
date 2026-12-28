@@ -265,7 +265,11 @@ export async function createOpenBuddyServer({
       const projects = store.reorderProjects(ids);
       // Dragging groups is the manual-ordering gesture, so the mode must follow it — otherwise
       // the sidebar would immediately re-sort the list back and the drag would look broken.
-      const settings = store.updateSidebarSettings({ groupSortMode: 'manual' });
+      // Shape matches `settings:updated` so one client reducer handles both.
+      const settings = {
+        defaultHarnessId: store.state.settings.defaultHarnessId,
+        sidebar: store.updateSidebarSettings({ groupSortMode: 'manual' }),
+      };
       publish('projects:reordered', {
         projects: projects.map((p) => ({ id: p.id, sortOrder: p.sortOrder })),
         settings,

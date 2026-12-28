@@ -78,6 +78,13 @@ export interface WorktreeInfo {
   baseBranch: string;
 }
 
+/** Minimal shape of one entry in the mixed pinned list (groups and tasks share one sequence). */
+export interface PinnedRef {
+  id: string;
+  pinned: boolean;
+  pinOrder: number | null;
+}
+
 export interface Session {
   id: string;
   /** `null` means ungrouped: the task lives in the "recent" section. */

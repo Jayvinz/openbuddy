@@ -1091,6 +1091,100 @@ kbd {
   color: var(--ink-4);
 }
 
+/* ---------- drag & drop (docs §3.3–3.6) ---------- */
+/* The lifted row: the source stays in place but reads as "picked up". */
+.session-row.is-dragging,
+.project-block.is-dragging {
+  opacity: 0.4;
+  transform: scale(0.98);
+}
+
+/* While a drag is in flight, show grab affordances on every droppable row. */
+.sidebar.is-dragging-active .project-main,
+.sidebar.is-dragging-active .session-main {
+  cursor: grabbing;
+}
+
+/* 2px insertion line for group re-ordering and pinned re-ordering. */
+.drop-wrap {
+  position: relative;
+}
+
+.drop-wrap.drop-before::before,
+.drop-wrap.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  z-index: 2;
+  pointer-events: none;
+}
+
+.drop-wrap.drop-before::before {
+  top: -1px;
+}
+
+.drop-wrap.drop-after::after {
+  bottom: -1px;
+}
+
+/* A group body that will receive the dragged task. */
+.project-sessions.drop-into {
+  background: var(--accent-soft);
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+/* Zone-level highlight: "pinned" and "recent" accept drops as a whole. */
+.section-body.drop-zone,
+.section-empty.drop-zone {
+  background: var(--accent-soft);
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.section-empty.drop-zone {
+  color: var(--accent-strong);
+}
+
+/* Guide bubble: shown when a group drag is refused because sorting is automatic. */
+.sort-guide {
+  position: fixed;
+  left: 50%;
+  bottom: 96px;
+  transform: translateX(-50%);
+  width: min(340px, calc(100vw - 32px));
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-card);
+  box-shadow: 0 12px 32px rgba(20, 24, 21, 0.16);
+  z-index: 60;
+}
+
+.sort-guide-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-1);
+  margin-bottom: 6px;
+}
+
+.sort-guide-desc {
+  margin: 0 0 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+
+.sort-guide-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .section-menu {
   top: 26px;
   right: 0;

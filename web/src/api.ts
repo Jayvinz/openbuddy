@@ -4,6 +4,7 @@ import type {
   ChangeSet,
   DirListing,
   Harness,
+  PinnedRef,
   Project,
   ProjectFile,
   Session,
@@ -77,19 +78,25 @@ export const api = {
     }),
 
   pinProject: (id: string, pinned: boolean, beforeId: string | null = null) =>
-    request<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/pin`, {
-      method: 'POST',
-      body: JSON.stringify({ pinned, beforeId }),
-    }),
+    request<{ project: Project; projects: PinnedRef[]; sessions: PinnedRef[] }>(
+      `/api/projects/${encodeURIComponent(id)}/pin`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ pinned, beforeId }),
+      },
+    ),
 
   pinSession: (id: string, pinned: boolean, beforeId: string | null = null) =>
-    request<{ session: SessionMeta }>(`/api/sessions/${encodeURIComponent(id)}/pin`, {
-      method: 'POST',
-      body: JSON.stringify({ pinned, beforeId }),
-    }),
+    request<{ session: SessionMeta; projects: PinnedRef[]; sessions: PinnedRef[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/pin`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ pinned, beforeId }),
+      },
+    ),
 
   reorderPinned: (order: string[]) =>
-    request<{ projects: unknown[]; sessions: unknown[] }>('/api/pinned/reorder', {
+    request<{ projects: PinnedRef[]; sessions: PinnedRef[] }>('/api/pinned/reorder', {
       method: 'POST',
       body: JSON.stringify({ order }),
     }),

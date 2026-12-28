@@ -328,7 +328,9 @@ test('API: pin endpoints, sidebar settings and reorder', async () => {
     await api(base, 'PATCH', '/api/settings', { sidebar: { groupSortMode: 'updatedAt' } });
     const reordered = await api(base, 'POST', '/api/projects/reorder', { order: [p2.id, p1.id] });
     assert.equal(reordered.status, 200);
-    assert.equal(reordered.data.settings.groupSortMode, 'manual');
+    // Nested under `sidebar`, like `settings:updated`, so one client reducer handles both.
+    // A flat shape here used to make the client drop the new mode silently.
+    assert.equal(reordered.data.settings.sidebar.groupSortMode, 'manual');
     assert.equal(reordered.data.projects.find((p) => p.id === p2.id).sortOrder, 0);
     assert.equal(reordered.data.projects.find((p) => p.id === p1.id).sortOrder, 1);
 
