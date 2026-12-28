@@ -10,6 +10,7 @@ import { ChatPanel } from './components/ChatPanel';
 import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal } from './components/Modals';
 import { GroupEditorModal } from './components/GroupEditorModal';
 import { MoveToGroupModal } from './components/MoveToGroupModal';
+import { TaskSearchModal } from './components/TaskSearchModal';
 import { RightPanel } from './components/RightPanel';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
@@ -96,6 +97,8 @@ export default function App() {
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   /** Guide bubble shown when a group is dragged while sorted by activity (docs §3.6). */
   const [sortGuideOpen, setSortGuideOpen] = useState(false);
+  /** Task search dialog (`Ctrl+K`, or the sidebar search button). */
+  const [searchOpen, setSearchOpen] = useState(false);
   const [probing, setProbing] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -183,6 +186,26 @@ export default function App() {
   useEffect(() => {
     if (!panelOpen) setPanelMax(false);
   }, [panelOpen]);
+
+  /**
+   * `Ctrl+K` opens task search (WorkBuddy uses the same binding for its global search).
+   *
+   * Skipped while the user is typing in a field: `Ctrl+K` inside a textarea is not a shortcut
+   * request, and hijacking it there would interrupt editing mid-sentence.
+   */
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'k' && event.key !== 'K') return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
+      event.preventDefault();
+      setSearchOpen(true);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // Keep at least one tab whenever the panel is visible, and keep the active tab valid.
   useEffect(() => {
@@ -325,6 +348,21 @@ export default function App() {
     setDraft(null);
     setActiveSessionId(id);
     setSidebarOpen(false);
+  };
+
+  /**
+   * Opening a search hit also expands its group: otherwise the task becomes the active
+   * conversation while its row stays hidden inside a collapsed group, which looks like nothing
+   * happened. `Sidebar` owns the collapse state, so the request goes through a DOM attribute
+   * rather than lifting that state up for a single caller.
+   */
+  const handleOpenSearchHit = (session: Session) => {
+    setSearchOpen(false);
+    handleSelectSession(session.id);
+    if (session.projectId) {
+      const row = document.querySelector<HTMLElement>(`[data-group-id="${session.projectId}"]`);
+      row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
   };
 
   const handleSelectDraft = () => {
@@ -823,6 +861,7 @@ export default function App() {
         onSelectDraft={handleSelectDraft}
         onNewSession={handleNewSession}
         onNewProject={() => setNewProjectOpen(true)}
+        onOpenSearch={() => setSearchOpen(true)}
         onOpenKernelManager={() => setKernelManagerOpen(true)}
         onRenameProject={(project) => setRenameProject(project)}
         onEditProject={(project) => setGroupEditor({ project })}
@@ -956,6 +995,14 @@ export default function App() {
           setPendingMoveSessionId(moveSession?.id ?? null);
           setGroupEditor({ project: null });
         }}
+      />
+      <TaskSearchModal
+        open={searchOpen}
+        sessions={state?.sessions ?? []}
+        projects={state?.projects ?? []}
+        activeRuns={state?.activeRuns ?? {}}
+        onClose={() => setSearchOpen(false)}
+        onOpen={handleOpenSearchHit}
       />
       <ConfirmDialog
         open={Boolean(confirm)}

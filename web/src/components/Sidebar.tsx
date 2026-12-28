@@ -12,6 +12,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  Search,
   Settings2,
   Trash2,
   X,
@@ -42,6 +43,7 @@ interface SidebarProps {
   onSelectDraft: () => void;
   onNewSession: (projectId: string) => void;
   onNewProject: () => void;
+  onOpenSearch: () => void;
   onOpenKernelManager: () => void;
   onRenameProject: (project: Project) => void;
   onEditProject: (project: Project) => void;
@@ -66,6 +68,7 @@ export function Sidebar({
   onSelectDraft,
   onNewSession,
   onNewProject,
+  onOpenSearch,
   onOpenKernelManager,
   onRenameProject,
   onEditProject,
@@ -825,6 +828,12 @@ export function Sidebar({
       <button type="button" className="new-project-btn" onClick={onNewProject}>
         <FolderPlus size={17} strokeWidth={2.2} />
         <span>新建分组</span>
+      </button>
+
+      <button type="button" className="sidebar-search-btn" onClick={onOpenSearch}>
+        <Search size={15} strokeWidth={2.2} />
+        <span>搜索任务</span>
+        <kbd className="sidebar-search-kbd">Ctrl K</kbd>
       </button>
 
       <div className="sidebar-scroll">
