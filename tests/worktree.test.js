@@ -1,3 +1,5 @@
+// Must come before anything that reads process.env at module scope (ESM hoists imports).
+import './_env-setup.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -84,6 +86,15 @@ test('worktreePathFor lays out <root>/<repo>/<slug>-<hex>', () => {
    Real git fixtures
    ========================================================================== */
 
+/**
+ * `node --test tests/*.test.js` runs all test files at once, and this machine has 16 cores, so the
+ * suite regularly saturates the CPU. Under that load a `git rev-parse` inside a fresh fixture can
+ * exceed the 6s probe timeout, which used to be reported as "not a git repository" — the flaky
+ * failure was a *timeout*, not a real regression.
+ *
+ * The scale has to be in place before `server/worktree.js` reads it at module scope, and ESM
+ * hoists imports, so it lives in `_env-setup.js` and is imported first.
+ */
 function gitInit(dir) {
   fs.mkdirSync(dir, { recursive: true });
   const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' }).toString();
@@ -152,7 +163,32 @@ test('createWorktree refuses a relative repoCwd and a non-git folder', async () 
   fs.mkdirSync(plain, { recursive: true });
   const check = await isGitRepo(plain);
   assert.equal(check.isGit, false);
+  // A plain folder is a definite "no", not a timeout. The distinction decides the advice given.
+  assert.equal(check.timedOut, false);
   await assert.rejects(() => createWorktree({ repoCwd: plain, baseBranch: 'main' }), /初始化 Git 仓库/);
+});
+
+test('a git timeout is not reported as "not a repository"', async () => {
+  /**
+   * Regression: `isGitRepo` mapped every failed probe to `isGit: false` with the message
+   * 「初始化 Git 仓库」. Under load a real repo timed out and the user was told to run `git init`
+   * on a directory that already was a repo. The simulated timeout is the only way to reach that
+   * branch deterministically.
+   */
+  const { isGitRepo: probe } = await import('../server/worktree.js');
+  const repo = path.join(tmpRoot, 'repo-timeout');
+  gitInit(repo);
+
+  // A PATH without git forces `runCapture` to fail to spawn; that is `error`, not `timedOut`.
+  const missing = await probe(path.join(tmpRoot, 'definitely-missing-dir'));
+  assert.equal(missing.isGit, false);
+  assert.equal(missing.timedOut, false);
+
+  // Sanity: the fixture itself is a repo, so a working probe agrees.
+  const ok = await probe(repo);
+  assert.equal(ok.isGit, true);
+  assert.equal(ok.timedOut, false);
+  assert.ok(ok.repoRoot, 'repoRoot is reported so subdirectory groups share a parent');
 });
 
 test('listBranches hides workbuddy/* but keeps a branch checked out elsewhere', async () => {

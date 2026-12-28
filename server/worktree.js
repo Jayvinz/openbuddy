@@ -86,8 +86,21 @@ export function worktreePathFor({ repoCwd, baseBranch, root = DEFAULT_WORKTREE_R
   return path.join(root, sanitizeRepoDirName(repoCwd), buildDirName(baseBranch, uid));
 }
 
+/**
+ * Environment knob for slow machines (docs §6.9).
+ *
+ * Every timeout below was chosen for an interactive desktop. Under heavy load — a full `node
+ * --test` run on 16 cores, a cold cache, a network drive — even `rev-parse` can exceed 6s, and a
+ * timed-out probe is indistinguishable from "not a repo" to the user. Scaling rather than raising
+ * the defaults keeps the interactive path responsive while letting CI and slow disks wait.
+ */
+const GIT_TIMEOUT_SCALE = (() => {
+  const raw = Number.parseFloat(process.env.OPENBUDDY_GIT_TIMEOUT_SCALE ?? '');
+  return Number.isFinite(raw) && raw > 0 ? raw : 1;
+})();
+
 function git(repoCwd, args, { timeoutMs = 20000 } = {}) {
-  return runCapture('git', ['-C', repoCwd, ...args], { timeoutMs });
+  return runCapture('git', ['-C', repoCwd, ...args], { timeoutMs: Math.round(timeoutMs * GIT_TIMEOUT_SCALE) });
 }
 
 function firstLine(text) {
@@ -102,11 +115,23 @@ export async function isGitRepo(cwd) {
   if (!cwd) return { isGit: false, repoRoot: null, error: null };
   const res = await git(cwd, ['rev-parse', '--is-inside-work-tree'], { timeoutMs: 6000 });
   if (!res.ok) {
-    return { isGit: false, repoRoot: null, error: res.error ? '未找到 git 命令' : firstLine(res.stderr) || null };
+    /**
+     * A timeout is **not** evidence of "not a repository" — it means git did not answer in time
+     * (busy machine, cold cache, network drive). Reporting `isGit: false` here made a real repo
+     * look uninitialised, which surfaced as 「初始化 Git 仓库以启用 Worktree」 on a repo that
+     * plainly was one. Distinguishing the two lets the caller say "try again" instead of
+     * "initialise git", which is the advice a timeout actually warrants.
+     */
+    return {
+      isGit: false,
+      repoRoot: null,
+      timedOut: Boolean(res.timedOut),
+      error: res.timedOut ? 'git 响应超时' : res.error ? '未找到 git 命令' : firstLine(res.stderr) || null,
+    };
   }
-  if (res.stdout.trim() !== 'true') return { isGit: false, repoRoot: null, error: null };
+  if (res.stdout.trim() !== 'true') return { isGit: false, repoRoot: null, timedOut: false, error: null };
   const top = await git(cwd, ['rev-parse', '--show-toplevel'], { timeoutMs: 6000 });
-  return { isGit: true, repoRoot: top.ok ? top.stdout.trim() || null : null, error: null };
+  return { isGit: true, repoRoot: top.ok ? top.stdout.trim() || null : null, timedOut: false, error: null };
 }
 
 /** Branches currently checked out by *any* worktree of this repo (`refs/heads/...`). */
@@ -208,7 +233,16 @@ export async function createWorktree({ repoCwd, baseBranch, root = DEFAULT_WORKT
   assertAbsoluteRepo(repoCwd);
 
   const check = await isGitRepo(repoCwd);
-  if (!check.isGit) throw new HttpError(400, '初始化 Git 仓库以启用 Worktree');
+  if (!check.isGit) {
+    // A timeout is retryable; "not a git repo" is not. Conflating them told users to run git init
+    // on a repository that already was one.
+    throw new HttpError(
+      400,
+      check.timedOut
+        ? 'Git 响应超时，请稍后重试（仓库可能正忙或位于网络盘）。'
+        : '初始化 Git 仓库以启用 Worktree',
+    );
+  }
 
   // A group folder may be a subdirectory of a repository. Name the worktree directory after the
   // *repository*, not the subdirectory, so two groups pointing at different folders of one repo

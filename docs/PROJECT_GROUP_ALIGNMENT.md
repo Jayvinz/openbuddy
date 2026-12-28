@@ -703,6 +703,31 @@ WorkBuddy 放设备侧是为了让徽标（Dock / 任务栏）能离线算。Ope
 已补字段，并新增 `tests/events.merge.test.js`：把**每个**字段都改一遍，断言全部能通过 merge。
 以后再加会话字段而忘了写进 `mergeMeta`，会在这里失败，而不是等到浏览器里才发现。
 
+#### 3.12.8 白名单的机械审计
+
+`unread` 那次事故的根因不是"忘了写一行"，而是**没有任何机制能发现忘了写**。
+所以补了 `tests/events.whitelist.test.js`，直接读源码比对三份清单：
+
+| 断言 | 防的是什么 |
+|---|---|
+| `SessionMeta` 的每个字段都被 `mergeMeta` 写入 | 客户端丢弃服务端发来的字段（`unread` 那次） |
+| `mergeMeta` 写的每个字段都存在于某个类型 | 改名只改一侧，留下一行永不生效的赋值 |
+| `Session` 的每个字段要么被合并、要么显式列入 `SESSION_ONLY` | 新增字段既不合并也不声明，服务端改了客户端永远看不到 |
+| `SESSION_ONLY` 保持诚实 | 字段开始随事件发送后，必须移进 `mergeMeta` 而不是留在名单里 |
+| `store.sessionMeta()` 与前端 `SessionMeta` 字段集合一致 | 只改服务端，字段在传输层就没了，客户端连症状都没有 |
+| `mergeMeta` 以 `...session` 打底 | 漏字段应退化为"不变"，而不是变成 `undefined` |
+
+**这套断言做过破坏性验证**（否则等于没测）：
+
+- 删掉 `mergeMeta` 里 `unread` 那一行 → 行为测试 2 条 + 结构审计 2 条同时失败
+- 同时在 `Session` 与 `SessionMeta` 里加一个 `snoozedUntil` 但不写进 `mergeMeta`
+  → 结构审计 2 条失败并点名字段
+
+**审计结论（当前状态无遗漏）**：`Session` 18 项 / `SessionMeta` 17 项 / `mergeMeta` 15 项，
+差额全部有解释——`id` 是匹配键，`messageCount` 不是会话状态（全量数据用 `messages[]`），
+`handle` 与 `messages` 是有意不随元数据发送。`events.ts` 其余分支（`settings:updated`、
+`project:updated`）走的是**整对象替换**，新增字段不会漏，不存在同类风险。
+
 **仍未复刻**：`buildSubfolderFlagKey` 的子文件夹聚合（OpenBuddy 分组不分层级）、
 `EnableUnifiedBadge` 徽标系统本身、「后台自动化按 `automationId` 去重只算最新一条」
 （OpenBuddy 没有后台自动化）。
@@ -1170,6 +1195,34 @@ WorkBuddy 的 worktree 子系统非常庞大（清理器就带了「未提交/�
 
 > 但**创建、删除、上限、命名规则、归属映射、失败回退**这六项必须完整对齐——它们才是这个特性的价值所在。
 
+### 6.9 超时语义与测试稳定性
+
+**一个真实缺陷：超时被当成了「不是 git 仓库」。**
+
+`isGitRepo` 用 `git rev-parse --is-inside-work-tree` 探测，超时 6 秒。原来任何失败都返回
+`{ isGit: false }`，于是 `createWorktree` 给出「初始化 Git 仓库以启用 Worktree」——
+**在一个明明是仓库的目录上，让用户去 `git init`**。
+
+触发条件是机器忙：`node --test tests/*.test.js` 会并发跑全部测试文件，16 核机器满载时，
+在刚建好的 fixture 里执行 `rev-parse` 也可能超过 6 秒。这不是测试写错，而是产品把两种
+完全不同的情况混成了同一种。
+
+修复分两层：
+
+| 层 | 改动 |
+| --- | --- |
+| 产品 | `isGitRepo` 区分 `timedOut`；超时给出「Git 响应超时，请稍后重试（仓库可能正忙或位于网络盘）」，而不是让人去 init |
+| 超时 | `git()` 支持 `OPENBUDDY_GIT_TIMEOUT_SCALE` 倍数（默认 1，不影响交互路径） |
+| 测试 | `tests/_env-setup.js` 在测试进程里设 `=5`，必须**第一个** import |
+
+**关于那个 import 顺序**：ESM 会提升 `import`，所以把
+`process.env.X = '5'` 直接写在 import 语句上面是**无效的**——被依赖的模块已经先求值了。
+这个坑本身很隐蔽（代码看起来完全正常），所以单独抽成一个模块并在注释里写明原因。
+
+**验证**：修复前连跑 5 轮，后 3 轮稳定复现同一失败；修复后连跑 **5 轮 × 197 项全部通过**。
+另加一条测试锁定语义：普通目录 `timedOut === false`（确切的「不是仓库」），
+而真实仓库 `isGit === true` 且给出 `repoRoot`（子目录分组要共享同一个父目录）。
+
 ---
 
 ## 7. API 与事件（REST + SSE）
@@ -1599,6 +1652,8 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
   → 修复前 `=1` 被静默忽略：接口返回 `worktreeDeleted:false` 且 `worktreeError:null`，
   看起来像「清理成功」。已在 `server/app.js` 同时接受 `true` / `1`，并加接口级测试锁定。
 - [x] 达到 50 个后，开关禁用并提示上限文案。
+- [x] 探测超时与「不是 git 仓库」区分开（§6.9）：超时提示重试，普通目录才提示 `git init`。
+- [x] `node --test tests/*.test.js` 在 16 核满载下连跑 5 轮全部通过（修复前 5 轮里失败 3 轮）。
 - [x] 右侧工作台（文件夹/变更/产物）在 worktree 会话中以 worktree 路径为根。
 
 ### 状态聚合小旗标
@@ -1629,6 +1684,9 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
 - [x] `PUT /api/sidebar/failed-seen` 为整集合替换，重复提交幂等；`ids` 非数组返回 400 且不清空已有集合。
 - [x] 重复 id、空串、非字符串在写入时被丢弃。
 - [x] `mergeMeta` 白名单漏字段这类缺陷由 `tests/events.merge.test.js` 兜住（逐字段往返）。
+- [x] 白名单结构性审计（§3.12.8）：`Session` / `SessionMeta` / `store.sessionMeta()` / `mergeMeta`
+      四份清单两两一致，差额仅 `id` / `messageCount` / `handle` / `messages` 且有明确理由。
+- [x] 审计有效性已做破坏性验证：删掉 `unread` 合并行、以及新增字段不入白名单，均能失败并点名字段。
 - [ ] 「后台自动化按 `automationId` 只算最新一条」——OpenBuddy 无后台自动化。
 - [ ] `EnableUnifiedBadge` 徽标系统本身（仍走默认路径，见 §3.12.3）。
 
