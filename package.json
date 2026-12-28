@@ -1,0 +1,58 @@
+{
+  "name": "openbuddy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenBuddy — a local-first agent workspace with pluggable execution kernels (omp, Claude Code, opencode, Codex).",
+  "license": "MIT",
+  "keywords": [
+    "agent",
+    "ai-coding",
+    "workbench",
+    "claude-code",
+    "opencode",
+    "omp",
+    "codex"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jayvinz/openbuddy.git"
+  },
+  "homepage": "https://github.com/Jayvinz/openbuddy#readme",
+  "bugs": {
+    "url": "https://github.com/Jayvinz/openbuddy/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c green,cyan \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:server": "node --watch server/index.js",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build": "tsc -p web/tsconfig.json --noEmit && vite build --config web/vite.config.ts",
+    "start": "node server/index.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "@fontsource-variable/jetbrains-mono": "^5.2.5",
+    "@fontsource-variable/manrope": "^5.2.5",
+    "cross-spawn": "^7.0.6",
+    "express": "^4.21.2",
+    "highlight.js": "^11.11.1",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-markdown": "^9.0.1",
+    "rehype-highlight": "^7.0.2",
+    "remark-gfm": "^4.0.0",
+    "which": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  }
+}
