@@ -546,6 +546,103 @@ URL 同步筛选（`parseFiltersFromURL` 把 status/date/page 写进地址栏，
 
 ---
 
+### 3.12 状态聚合小旗标
+
+**形态：折叠的分组头右侧出现一枚小旗标，一眼回答「这个组需要我吗」。** 展开后旗标消失。
+
+调研来源（`renderer/assets/slot-CXyQzLy2.js`：`computeSectionTaskFlags` / `FlagAccumulator` /
+`pickHighestFlag` / `resolveSectionStatusDisplay` / `Hr` / `SectionStatusFlagInner`，文案取自
+`conversation.sectionFlag.tooltip.*` 与 `taskStatus.pending.tag`）。
+
+#### 3.12.1 优先级是固定数组，不是「越严重越优先」
+
+`FLAG_PRIORITY = ['pending', 'failed', 'unread', 'working']`，索引最小者胜：
+
+| 组合 | 显示 | 为什么 |
+| --- | --- | --- |
+| 有 failed + 有 pending | 「待确认」 | 审批请求正在阻塞用户，失败的可以稍后再读 |
+| 有 unread + 有 failed | 失败三角 | |
+| 有 working + 有 unread | 蓝点 | |
+
+「失败的比待确认更严重」是很自然的直觉，但实现是数组顺序。**照直觉写就会错**。
+
+#### 3.12.2 运行中是并行桶，不是第七种旗标
+
+`FlagAccumulator` 有 `buckets` 和 `workingBuckets` 两套账本，所以一个聚合结果可以同时是
+`flag: 'failed'` 且 `hasWorking: true`。这把「主导旗标」和「是否有任务在跑」拆成了两个独立事实——
+否则「有一个失败 + 一个在跑」的组只能报告其中一个，另一个就永久不可见。
+
+#### 3.12.3 三个函数的职责，以及我第一版抄错的地方
+
+| 环节 | 真实实现 | 第一版的错误 |
+| --- | --- | --- |
+| 调用侧 | `statusSlot(key, !expanded, badgeCount > 0)`——第二实参是 **collapsed** | 传了 `hasDot` 的位置 |
+| 早返回 | `Hr(key, collapsed, hasDot)`：`if (!collapsed) return` | 以为在 `resolveSectionStatusDisplay` 里 |
+| 判定 | `resolveSectionStatusDisplay(aggregate, unifiedBadgeEnabled, hasDot)`——第二实参是 **特性开关** `EnableUnifiedBadge`（默认 `false`） | 当成了 `expanded` |
+
+因为签名读错，第一版把「展开」当成了工作流开关，行为正好相反：**折叠时不显示、展开时才显示**。
+首次浏览器验证就暴露了（三个展开的分组头全部带旗标）。修正后三条职责各自独立：
+
+```
+statusSlot(key, collapsed, hasDot)
+  └─ if (!collapsed) return null          // 展开不画，旗标只是折叠态的摘要
+     └─ resolveSectionStatusDisplay(aggregate, unifiedBadge, hasDot)
+          ├─ unifiedBadge = false（OpenBuddy 走的路径）
+          │    └─ 主导旗标原样返回；working 主导时返回 spinner
+          └─ unifiedBadge = true
+               └─ 有 dot → 不画；无 dot → spinner；无运行中 → 不画
+```
+
+`unifiedBadgeEnabled` 那条分支在 OpenBuddy 里**不会触发**（没有统一徽标系统），但保留下来并加了测试，
+这样以后有人对照 WorkBuddy 源码时不会以为漏抄了一个分支。
+
+#### 3.12.4 视觉
+
+| 旗标 | 图形 | 颜色 |
+| --- | --- | --- |
+| `failed` | 16px 实心三角（`CircleAlert`，`fill: currentColor`） | `--danger` |
+| `working` | 14px spinner（`prefers-reduced-motion` 时静止） | `--accent` |
+| `unread` | 6px 圆点 | `#3b7dd8` |
+| `pending` | 文字「待确认」+ 5px 圆点，药丸底 | `--warn` / `--warn-soft` |
+
+**没有数字徽标。** 第一版我自己加了 `(n)` 计数，但 `SectionStatusFlagInner` 里没有任何计数——
+旗标回答的是「需不需要我」，而一个数字会诱使用户去做「还剩 3 个要处理」的心算，折叠列表撑不起这个语义。已删除。
+
+状态挂在 `data-flag` 属性上（与 WorkBuddy 一致），样式用属性选择器，类名不再承载状态。
+
+#### 3.12.5 点击行为
+
+旗标整体是 `role="button" tabIndex={0}`，`Enter` / `Space` 等价于点击。点击做三件事：
+展开分组 → 展开预览（越过 `GROUP_PREVIEW_COUNT` 截断）→ 滚动到第一个触发该旗标的任务行。
+这样才能兑现 tooltip 承诺的「点击打开」。`event.stopPropagation()` 保证不会同时触发分组头的折叠切换。
+
+#### 3.12.6 `pending` 语义差异（与 WorkBuddy 有意偏离）
+
+这是本项里唯一的主动偏离，也是最容易踩的一处：
+
+| 产品 | `pending` 的含义 |
+| --- | --- |
+| WorkBuddy | **Agent 被阻塞，等你审批**——所以它排在优先级第一位 |
+| OpenBuddy | **创建后从未运行**——`store.js` 创建会话时就写 `status: 'pending'`，只有跑起来才会改 |
+
+直接搬过来，**每一个新建任务的分组都会亮起「待确认」**——最响的假阳性，因为新任务什么都没在要求用户。
+OpenBuddy 也没有任何审批流（`web/src` 与 `server` 全局搜 `待确认` / `awaiting` / `approval` 无结果），
+所以这个旗标在 OpenBuddy 永远不该出现。
+
+处理方式：`adaptFlagStatus()` 把 `pending` 映射为「无旗标」，集中在一处，并把原因写在代码里；
+`FlagKind` 与优先级数组保留 `pending` 分支，这样对照 WorkBuddy 源码时不会以为漏抄。
+
+验证方式：新建分组 + 新建任务（状态确认为 `pending`），折叠后**不出现**「待确认」旗标。
+
+#### 3.12.7 未复刻
+
+`unread` 旗标的数据源（OpenBuddy 没有未读概念，`FlagTask.unread` 字段保留以便规则完整）、
+`failedSeenIds` 的持久化（已读取并暴露为参数，暂未接入 UI）、
+`buildSubfolderFlagKey` 的子文件夹聚合（OpenBuddy 分组不分层级）、
+`EnableUnifiedBadge` 徽标系统本身。
+
+---
+
 ## 4. 交互规格：分组编辑器与重命名
 
 WorkBuddy 有**两个**改名入口，语义不同，必须都做。
@@ -1036,7 +1133,7 @@ A、B、C、D 四项已于 2026-12-28 由产品确认，均采用推荐方案，
 
 ### 阶段一：结构对齐（P0，必须）
 
-> 状态：**阶段一、二、三全部完成；阶段四进行中（筛选、批量操作已完成）**；剩余 §11 明确不复刻的部分与阶段四其余项。
+> 状态：**阶段一、二、三全部完成；阶段四进行中（筛选、批量操作、状态聚合小旗标已完成）**；剩余 §11 明确不复刻的部分与阶段四其余项。
 
 1. ✅ 数据模型 v2 + 迁移 + 备份 + 幂等。
 2. ✅ 三分区布局：置顶 / 最近 / 分组。分区可折叠、显示计数、分区头右键菜单项（排序/折叠全部）。
@@ -1106,12 +1203,17 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
 3. ✅ 归档与恢复。`archivedAt` 落库；侧栏顶部「已归档的任务」入口支持搜索 / 恢复 / 永久删除。
    WorkBuddy 靠「设置 · 数据管理」恢复，OpenBuddy 没有设置页，因此必须有独立入口——
    否则批量归档等于把任务藏起来，与删除无法区分。
-4. ⬜ 状态聚合小旗标（分组头上的运行中/失败汇总；`status` 已就绪，可直接聚合）。
-   `allSelected` 的三态逻辑已在 `sidebar-batch.ts` 里成型，可复用。
+4. ✅ 状态聚合小旗标（分组头上的运行中/失败汇总）。见 §3.12。
+   聚合与判定抽到 `web/src/sidebar-flags.ts`，18 个单测覆盖「固定优先级数组」「运行中并行桶」
+   「展开不渲染」「统一徽标分支」等易错点。**两处对 WorkBuddy 的有意偏离/纠正**：
+   ① `pending` 在 OpenBuddy 表示「创建后未运行」，映射为无旗标（否则每个新任务的分组都误报「待确认」）；
+   ② 首版把 `resolveSectionStatusDisplay` 的第二个参数当成 `expanded`，行为正好相反（折叠不显示、
+   展开才显示），浏览器验证时暴露后按真实签名重写。
 5. ⬜ 悬停卡（更新于 X / 所属分组 / 工作目录）。
 6. ⬜ 分区顺序拖拽。
 7. ⬜ 会话数量上限提示。
 8. ⬜ worktree 批量清理向导（§6.8 已明确首版不做）。
+9. ⬜ 批量操作「进度条与取消」中途态的实测截图（逻辑与单测已就绪，缺浏览器端逐帧验证）。
 
 ---
 
@@ -1244,6 +1346,22 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
 - [x] 清理失败时 toast「任务已删除，Worktree 分支和文件删除失败」，任务列表已不含该项。
 - [x] 达到 50 个后，开关禁用并提示上限文案。
 - [x] 右侧工作台（文件夹/变更/产物）在 worktree 会话中以 worktree 路径为根。
+
+### 状态聚合小旗标
+- [x] 折叠的分组头显示旗标；**展开的分组头一律不显示**（`Hr` 的 `if (!collapsed) return`）。
+- [x] 有失败任务的分组显示实心三角，颜色为 `--danger`，tooltip「有任务失败，点击打开」。
+- [x] 有运行中任务的分组显示 spinner，颜色为 `--accent`，tooltip「有任务进行中，点击打开」。
+- [x] `planning` 归入运行中家族，与 `working` 同样显示 spinner。
+- [x] 同时有失败与运行中时，折叠态显示失败三角（默认路径下主导旗标优先，见 §3.12.3）。
+- [x] 只有已完成任务的分组不显示任何旗标。
+- [x] 旗标没有数字计数（与 `SectionStatusFlagInner` 一致，见 §3.12.4）。
+- [x] 点击旗标会展开分组、展开预览并滚动到第一个触发该旗标的任务行。
+- [x] 点击旗标不会同时触发分组头的折叠切换。
+- [x] `Enter` / `Space` 等价于点击旗标。
+- [x] 新建任务（`status: 'pending'`）的分组**不显示**「待确认」（语义差异，见 §3.12.6）。
+- [x] 旗标统计基于分组**全部**任务，不受筛选影响（筛选隐藏了失败行也仍显示失败旗标）。
+- [ ] 「未读」旗标（OpenBuddy 无未读概念，见 §3.12.7）。
+- [ ] `failedSeenIds` 的持久化与「已读即不再提示」（参数已就绪，UI 未接入）。
 
 ### 兼容
 - [ ] v1 数据升级后，分组顺序与升级前视觉一致，且没有任务掉进「最近」。

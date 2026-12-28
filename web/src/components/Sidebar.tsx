@@ -28,6 +28,8 @@ import { BrandMark } from './BrandMark';
 import { kernelShortLabel } from './Kernel';
 import { countGroupTasks, isVisibleTask, listPinned, listRecent, sortGroups, tasksOfGroup } from '../sidebar-sections';
 import { filterTasks, hasFilter, describeFilter, type TaskFilterState } from '../sidebar-filter';
+import { computeSectionFlag, idsForFlag, resolveSectionFlagDisplay } from '../sidebar-flags';
+import { SectionStatusFlag } from './SectionStatusFlag';
 import {
   collectSelectableIds,
   filterEffectiveSelection,
@@ -372,6 +374,7 @@ export function Sidebar({
         <div
           key={session.id}
           className={rowClass}
+          data-session-id={session.id}
           title={selectability.selectable ? undefined : (selectability.reason ?? undefined)}
           onClick={() => toggleTaskSelection(session)}
           onContextMenu={(event) => {
@@ -414,6 +417,7 @@ export function Sidebar({
       <div
         key={session.id}
         className={rowClass}
+        data-session-id={session.id}
         draggable
         onDragStart={startDrag({ kind: 'task', id: session.id })}
         onDragEnd={finishDrag}
@@ -538,6 +542,17 @@ export function Sidebar({
     // It is computed from the group's *visible* tasks so a filter cannot select hidden rows.
     const groupSelect = groupSelectState(visible, batchSelected, isSessionRunning);
 
+    /**
+     * Status aggregate (docs §3.12). Always computed from the group's **full** task list, never
+     * the filtered/previewed slice: the badge answers "does this group need me?", and a filter
+     * that hides the failing row must not also hide the fact that it exists.
+     *
+     * `hasDot` is always false — this header has no dot badge of its own (WorkBuddy's comes from
+     * the unified badge system, which OpenBuddy does not have).
+     */
+    const groupAggregate = computeSectionFlag(allTasks);
+    const groupFlag = resolveSectionFlagDisplay(groupAggregate, isCollapsed, false);
+
     const head = (
       <div className="project-head">
         {batchMode && groupSelect.selectable ? (
@@ -594,6 +609,24 @@ export function Sidebar({
           <span className="project-name">{project.name}</span>
           <span className="project-count">{total}</span>
         </button>
+        {groupFlag ? (
+          <SectionStatusFlag
+            flag={groupFlag.flag}
+            onLocate={() => {
+              // Opening the group is the whole point of 「点击打开」; scroll to the first task
+              // that raised the flag so the click lands on something.
+              setCollapsedGroups((prev) => ({ ...prev, [project.id]: false }));
+              setExpandedPreview((prev) => ({ ...prev, [project.id]: true }));
+              const first = groupFlag.orderedIds[0];
+              if (!first) return;
+              window.setTimeout(() => {
+                document
+                  .querySelector(`[data-session-id="${first}"]`)
+                  ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+              }, 60);
+            }}
+          />
+        ) : null}
         <div className="project-actions project-menu-anchor">
           <button
             type="button"

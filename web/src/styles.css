@@ -6894,3 +6894,84 @@ body.rp-resizing {
 .archive-action.is-danger:hover {
   background: var(--danger-soft);
 }
+
+/* ==========================================================================
+   Section status flags (docs §3.12)
+   A collapsed group's one-line answer to "does this need me?".
+   ========================================================================== */
+
+.section-flag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.14s ease, opacity 0.14s ease;
+}
+
+.section-flag:hover {
+  background: var(--surface-muted);
+}
+
+.section-flag:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* State comes from `data-flag`, matching WorkBuddy's own attribute-driven styling. */
+.section-flag[data-flag='failed'] {
+  color: var(--danger);
+}
+
+.section-flag[data-flag='working'] {
+  color: var(--accent);
+}
+
+.section-flag[data-flag='unread'] {
+  color: #3b7dd8;
+}
+
+/* The pending flag carries a word, so it needs the pill shape WorkBuddy uses. */
+.section-flag[data-flag='pending'] {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 99px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.section-flag-dot,
+.section-flag-tag-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.section-flag-tag-dot {
+  width: 5px;
+  height: 5px;
+  opacity: 0.75;
+}
+
+.section-flag-spinner {
+  animation: ob-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .section-flag-spinner {
+    animation: none;
+  }
+}
