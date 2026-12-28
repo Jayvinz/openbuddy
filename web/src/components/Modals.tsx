@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Check, FolderPlus, Layers, RefreshCw, Star } from 'lucide-react';
 import type { Harness, Project } from '../types';
 import { cleanVersion, errorMessage } from '../format';
@@ -326,6 +326,8 @@ export function ConfirmDialog({
   description,
   confirmLabel,
   tone = 'danger',
+  extra,
+  disabled = false,
   onClose,
   onConfirm,
 }: {
@@ -334,6 +336,9 @@ export function ConfirmDialog({
   description: string;
   confirmLabel: string;
   tone?: 'danger' | 'primary';
+  /** Extra content between the copy and the buttons (e.g. the Worktree cleanup checkbox). */
+  extra?: ReactNode;
+  disabled?: boolean;
   onClose: () => void;
   onConfirm: () => Promise<void> | void;
 }) {
@@ -343,7 +348,7 @@ export function ConfirmDialog({
   }, [open]);
 
   const handleConfirm = async () => {
-    if (busy) return;
+    if (busy || disabled) return;
     setBusy(true);
     try {
       await onConfirm();
@@ -355,6 +360,7 @@ export function ConfirmDialog({
   return (
     <Modal open={open} onClose={() => !busy && onClose()} title={title} width={460}>
       <p className="confirm-text">{description}</p>
+      {extra}
       <div className="form-actions">
         <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>
           取消
@@ -363,7 +369,7 @@ export function ConfirmDialog({
           type="button"
           className={tone === 'danger' ? 'btn-danger' : 'btn-primary'}
           onClick={() => void handleConfirm()}
-          disabled={busy}
+          disabled={busy || disabled}
         >
           {busy ? '处理中…' : confirmLabel}
         </button>

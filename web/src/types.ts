@@ -166,11 +166,23 @@ export interface ActiveRun {
 
 export interface AppState {
   app: AppInfo;
-  settings: { defaultHarnessId: string; sidebar: SidebarSettings };
+  settings: { defaultHarnessId: string; sidebar: SidebarSettings } & WorktreeSettings;
   harnesses: Harness[];
   projects: Project[];
   sessions: Session[];
   activeRuns: Record<string, ActiveRun>;
+}
+
+export interface WorktreeSettings {
+  /** `null` = use the default `~/WorkBuddy/Worktrees`. */
+  worktreeRoot: string | null;
+  worktreeLimit: number;
+}
+
+export interface WorktreeDraft {
+  enabled: boolean;
+  /** `null` = follow the repo's current branch. */
+  baseBranch: string | null;
 }
 
 export interface Draft {
@@ -178,6 +190,31 @@ export interface Draft {
   projectId: string | null;
   harnessId: string;
   model: string;
+  /** Independent checkout for this task; created at send time, never when the switch flips. */
+  worktree: WorktreeDraft;
+}
+
+export interface BranchEntry {
+  type: 'local' | 'remote';
+  name: string;
+  ref: string;
+  current: boolean;
+  /** Already checked out in some worktree (informational only). */
+  occupied?: boolean;
+}
+
+export interface BranchList {
+  branches: BranchEntry[];
+  currentBranch: string | null;
+}
+
+export interface WorktreeStatus {
+  isRepo: boolean;
+  hasUncommittedChanges: boolean;
+  stagedAdditions: number;
+  stagedDeletions: number;
+  unstagedAdditions: number;
+  unstagedDeletions: number;
 }
 
 export interface ServerEvent {

@@ -5,6 +5,7 @@ import {
   Folder,
   FolderInput,
   FolderPlus,
+  GitBranch,
   Loader2,
   MessageSquarePlus,
   MoreHorizontal,
@@ -219,6 +220,12 @@ export function Sidebar({
             <span className="session-status-dot" style={{ background: harness?.accent || '#8a928d' }} />
           )}
           <span className="session-title">{session.title}</span>
+          {/* Worktree tasks run in their own checkout; the badge keeps that visible at a glance. */}
+          {session.worktree?.taskBranch ? (
+            <span className="session-worktree" title={`独立工作区：${session.worktree.worktreePath}`}>
+              <GitBranch size={10} />
+            </span>
+          ) : null}
           {!running ? <span className="session-kernel">{kernelShortLabel(harness, session.harnessId)}</span> : null}
         </button>
         <button

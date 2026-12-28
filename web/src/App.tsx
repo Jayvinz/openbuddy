@@ -1,10 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { AlertCircle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
 import { api } from './api';
 import { applyEvent } from './events';
 import { errorMessage } from './format';
 import { resolveDrop, type DragPayload, type DropContext, type DropTarget } from './sidebar-drag';
-import type { AppState, Draft, GroupSortMode, PanelTab, PanelTabKind, Project, ServerEvent, Session } from './types';
+import type { AppState, Draft, GroupSortMode, PanelTab, PanelTabKind, Project, ServerEvent, Session, WorktreeStatus } from './types';
+import {
+  WORKTREE_CLEANUP_FAILED_TOAST,
+  WORKTREE_FALLBACK_TOAST,
+  deleteDialogCopy,
+  worktreeBlockReason,
+  worktreeDirtyDetail,
+  worktreeDirtyWarning,
+} from './worktree-rules';
 import { BrandMark } from './components/BrandMark';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal } from './components/Modals';
@@ -26,6 +34,10 @@ interface ConfirmState {
   description: string;
   confirmLabel: string;
   action: () => Promise<void>;
+  /** Optional extra content above the actions (Worktree cleanup checkbox + dirty warning). */
+  extra?: ReactNode;
+  /** Blocks the confirm button (e.g. a worktree status probe is still running). */
+  disabled?: boolean;
 }
 
 const FALLBACK_ORDER = ['omp', 'opencode', 'claude', 'codex', 'mock'];
@@ -35,6 +47,16 @@ const PANEL_WIDTH_MAX = 760;
 const PANEL_WIDTH_STORAGE = 'openbuddy.panel.width';
 const PANEL_OPEN_STORAGE = 'openbuddy.panel.open';
 type QuickPanelKey = 'browser' | 'folder' | 'changes' | 'scratch';
+
+/** Every new draft starts with the Worktree switch off: the default must not touch git. */
+function makeDraft(state: AppState, projectId: string | null): Draft {
+  return {
+    projectId,
+    harnessId: pickDefaultHarness(state),
+    model: '',
+    worktree: { enabled: false, baseBranch: null },
+  };
+}
 
 function pickDefaultHarness(state: AppState): string {
   const available = new Set(state.harnesses.filter((h) => h.available).map((h) => h.id));
@@ -99,6 +121,16 @@ export default function App() {
   const [sortGuideOpen, setSortGuideOpen] = useState(false);
   /** Task search dialog (`Ctrl+K`, or the sidebar search button). */
   const [searchOpen, setSearchOpen] = useState(false);
+  /** Draft-time Worktree probe result for the group's primary folder (docs §6.4). */
+  const [worktreeProbe, setWorktreeProbe] = useState<{
+    cwd: string;
+    isGit: boolean;
+    currentBranch: string | null;
+    count: number;
+    limit: number;
+  } | null>(null);
+  /** True while the server creates a checkout before the task exists. */
+  const [worktreeCreating, setWorktreeCreating] = useState(false);
   const [probing, setProbing] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -343,6 +375,44 @@ export default function App() {
     }
   }, [state, draft]);
 
+  /**
+   * Probe the group's primary folder when a draft opens: is it a git repo, what is its current
+   * branch, and how many worktrees already exist. This only *reads*; nothing is created until the
+   * first message is sent (docs §6.7).
+   */
+  const draftRepoCwd = useMemo(() => {
+    if (!state || !draft?.projectId) return null;
+    const project = state.projects.find((p) => p.id === draft.projectId);
+    if (!project) return null;
+    return (project.folders.find((f) => f.primary) || project.folders[0])?.path || project.path || null;
+  }, [state, draft?.projectId]);
+
+  const worktreeLimit = state?.settings.worktreeLimit ?? 50;
+
+  useEffect(() => {
+    if (!draftRepoCwd) {
+      setWorktreeProbe(null);
+      return;
+    }
+    let cancelled = false;
+    Promise.allSettled([api.isGitRepo(draftRepoCwd), api.getWorktreeCount(draftRepoCwd), api.listBranches(draftRepoCwd)])
+      .then(([gitRes, countRes, branchRes]) => {
+        if (cancelled) return;
+        const isGit = gitRes.status === 'fulfilled' ? gitRes.value.isGit : false;
+        setWorktreeProbe({
+          cwd: draftRepoCwd,
+          isGit,
+          // The picker reloads the list itself; here we only need the initial label.
+          currentBranch: branchRes.status === 'fulfilled' ? branchRes.value.currentBranch : null,
+          count: countRes.status === 'fulfilled' ? countRes.value.count : 0,
+          limit: countRes.status === 'fulfilled' ? countRes.value.limit : worktreeLimit,
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draftRepoCwd, worktreeLimit]);
+
   // ---------- navigation ----------
   const handleSelectSession = (id: string) => {
     setDraft(null);
@@ -372,7 +442,7 @@ export default function App() {
 
   const handleNewSession = (projectId: string) => {
     if (!state) return;
-    setDraft({ projectId, harnessId: pickDefaultHarness(state), model: '' });
+    setDraft(makeDraft(state, projectId));
     setActiveSessionId(null);
     setSidebarOpen(false);
   };
@@ -385,7 +455,7 @@ export default function App() {
     setSidebarOpen(false);
     pushToast(res.createdDirectory ? `已创建目录并添加分组「${res.project.name}」` : `已添加分组「${res.project.name}」`, 'success');
     if (state) {
-      setDraft({ projectId: res.project.id, harnessId: pickDefaultHarness(state), model: '' });
+      setDraft(makeDraft(state, res.project.id));
       setActiveSessionId(null);
     }
   };
@@ -627,23 +697,142 @@ export default function App() {
   };
 
   // ---------- sessions ----------
+  /**
+   * Three-layer delete confirmation (docs §6.6).
+   *
+   * A worktree task must not reuse the normal copy, or the user believes they are only removing a
+   * record while uncommitted code is on the line. The cleanup checkbox defaults to *unchecked*.
+   */
   const requestDeleteSession = (session: Session) => {
+    const copy = deleteDialogCopy(session);
+    const worktree = session.worktree;
+
+    if (!worktree?.worktreePath) {
+      setConfirm({
+        title: copy.title,
+        description: copy.description,
+        confirmLabel: copy.confirmLabel,
+        action: async () => {
+          try {
+            await api.deleteSession(session.id);
+            if (activeSessionId === session.id) setActiveSessionId(null);
+            pushToast('会话已删除', 'success');
+          } catch (error) {
+            pushToast(errorMessage(error), 'error');
+          } finally {
+            setConfirm(null);
+          }
+        },
+      });
+      return;
+    }
+
+    // Probe uncommitted changes before rendering the dialog so the warning is already there.
     setConfirm({
-      title: '删除会话',
-      description: `将删除会话「${session.title}」及其全部 ${session.messages.length} 条消息记录。若会话正在运行，会先停止内核进程。`,
-      confirmLabel: '删除会话',
-      action: async () => {
-        try {
-          await api.deleteSession(session.id);
-          if (activeSessionId === session.id) setActiveSessionId(null);
-          pushToast('会话已删除', 'success');
-        } catch (error) {
-          pushToast(errorMessage(error), 'error');
-        } finally {
-          setConfirm(null);
-        }
-      },
+      title: copy.title,
+      description: '正在读取 Worktree 状态…',
+      confirmLabel: copy.confirmLabel,
+      disabled: true,
+      action: async () => {},
     });
+
+    void api
+      .getWorktreeStatus(worktree.worktreePath)
+      .then((status) => {
+        const cleanupState = { checked: copy.cleanupDefault, status };
+        const renderExtra = (state: { checked: boolean; status: WorktreeStatus }) => (
+          <div className="wt-delete-extra">
+            <label className="wt-delete-check">
+              <input
+                type="checkbox"
+                checked={state.checked}
+                onChange={(event) => {
+                  cleanupState.checked = event.target.checked;
+                  // Re-render the dialog with the new state (the checkbox owns no component state).
+                  setConfirm((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          extra: renderExtra({ ...cleanupState, checked: event.target.checked }),
+                        }
+                      : prev,
+                  );
+                }}
+              />
+              <span>{copy.cleanupLabel}</span>
+            </label>
+            {state.checked && worktreeDirtyWarning(state.status) ? (
+              <div className="wt-delete-warn" role="alert">
+                <strong>{worktreeDirtyWarning(state.status)}</strong>
+                <p>{worktreeDirtyDetail(state.status)}</p>
+              </div>
+            ) : null}
+          </div>
+        );
+
+        setConfirm({
+          title: copy.title,
+          description: copy.description,
+          confirmLabel: copy.confirmLabel,
+          extra: renderExtra(cleanupState),
+          action: async () => {
+            const deleteWorktree = cleanupState.checked;
+            try {
+              const res = await api.deleteSession(session.id, { deleteWorktree });
+              if (activeSessionId === session.id) setActiveSessionId(null);
+              if (deleteWorktree && res.worktreeError) {
+                // The record is already gone; the files are not. Say exactly that.
+                pushToast(WORKTREE_CLEANUP_FAILED_TOAST, 'error');
+              } else if (deleteWorktree) {
+                pushToast('任务与 Worktree 已删除', 'success');
+              } else {
+                pushToast('任务已删除，Worktree 文件已保留在磁盘上', 'success');
+              }
+            } catch (error) {
+              pushToast(errorMessage(error), 'error');
+            } finally {
+              setConfirm(null);
+            }
+          },
+        });
+      })
+      .catch(() => {
+        // A failed probe must not block deletion: fall back to the plain copy with no warning.
+        const cleanupState = { checked: copy.cleanupDefault, status: null as WorktreeStatus | null };
+        setConfirm({
+          title: copy.title,
+          description: copy.description,
+          confirmLabel: copy.confirmLabel,
+          extra: (
+            <div className="wt-delete-extra">
+              <label className="wt-delete-check">
+                <input
+                  type="checkbox"
+                  checked={cleanupState.checked}
+                  onChange={(event) => {
+                    cleanupState.checked = event.target.checked;
+                    setConfirm((prev) => (prev ? { ...prev, extra: prev.extra } : prev));
+                  }}
+                />
+                <span>{copy.cleanupLabel}</span>
+              </label>
+            </div>
+          ),
+          action: async () => {
+            const deleteWorktree = cleanupState.checked;
+            try {
+              const res = await api.deleteSession(session.id, { deleteWorktree });
+              if (activeSessionId === session.id) setActiveSessionId(null);
+              if (deleteWorktree && res.worktreeError) pushToast(WORKTREE_CLEANUP_FAILED_TOAST, 'error');
+              else pushToast(deleteWorktree ? '任务与 Worktree 已删除' : '任务已删除，Worktree 文件已保留在磁盘上', 'success');
+            } catch (error) {
+              pushToast(errorMessage(error), 'error');
+            } finally {
+              setConfirm(null);
+            }
+          },
+        });
+      });
   };
 
   // ---------- kernel / model configuration ----------
@@ -745,13 +934,25 @@ export default function App() {
     const current = draft;
     if (!current) return;
     let createdId: string | null = null;
+    const wantsWorktree = current.worktree.enabled && Boolean(draftRepoCwd);
     try {
+      if (wantsWorktree) setWorktreeCreating(true);
       const created = await api.createSession({
         projectId: current.projectId,
         harnessId: current.harnessId,
         model: current.model || null,
+        // The server creates the checkout inside this request, so a failed send never leaves an
+        // orphan directory. A failed *worktree* falls back to a normal task and reports why.
+        worktree: wantsWorktree
+          ? { enabled: true, baseBranch: current.worktree.baseBranch }
+          : undefined,
       });
       createdId = created.session.id;
+      if (wantsWorktree && created.worktreeError) {
+        pushToast(`${WORKTREE_FALLBACK_TOAST}（${created.worktreeError}）`, 'error');
+      } else if (created.worktreeCreated) {
+        pushToast(`已创建独立工作区：${created.session.worktree?.taskBranch || 'worktree'}`, 'success');
+      }
       setState((prev) => (prev ? applyEvent(prev, { type: 'session:created', session: created.session }) : prev));
       setDraft((prev) => (prev === current ? null : prev));
       setActiveSessionId(created.session.id);
@@ -763,6 +964,8 @@ export default function App() {
         pushToast(errorMessage(error), 'error');
       }
       throw error;
+    } finally {
+      setWorktreeCreating(false);
     }
   };
 
@@ -911,6 +1114,34 @@ export default function App() {
             onSend={sendDraft}
             onStop={() => {}}
             onProbe={handleProbe}
+            worktree={
+              draftRepoCwd
+                ? {
+                    cwd: draftRepoCwd,
+                    enabled: draft.worktree.enabled,
+                    baseBranch: draft.worktree.baseBranch,
+                    currentBranch: worktreeProbe?.cwd === draftRepoCwd ? worktreeProbe.currentBranch : null,
+                    blockReason: worktreeBlockReason({
+                      isGit: worktreeProbe?.cwd === draftRepoCwd ? worktreeProbe.isGit : true,
+                      count: worktreeProbe?.count ?? 0,
+                      limit: worktreeProbe?.limit ?? worktreeLimit,
+                    }),
+                    onToggle: (enabled) =>
+                      setDraft((prev) => (prev ? { ...prev, worktree: { ...prev.worktree, enabled } } : prev)),
+                    onSelectBranch: (branch) =>
+                      setDraft((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              // Picking a base branch is the intent to use a worktree.
+                              worktree: { enabled: true, baseBranch: branch },
+                            }
+                          : prev,
+                      ),
+                  }
+                : null
+            }
+            worktreeCreating={worktreeCreating}
           />
         ) : (
           <WelcomeView
@@ -1009,6 +1240,8 @@ export default function App() {
         title={confirm?.title || ''}
         description={confirm?.description || ''}
         confirmLabel={confirm?.confirmLabel || '确认'}
+        extra={confirm?.extra}
+        disabled={confirm?.disabled}
         onClose={() => setConfirm(null)}
         onConfirm={async () => {
           if (confirm) await confirm.action();

@@ -1,6 +1,7 @@
 import type {
   AppState,
   Artifact,
+  BranchList,
   ChangeSet,
   DirListing,
   Harness,
@@ -10,6 +11,9 @@ import type {
   Session,
   SessionMeta,
   SidebarSettings,
+  WorktreeInfo,
+  WorktreeSettings,
+  WorktreeStatus,
 } from './types';
 
 export class ApiError extends Error {
@@ -113,8 +117,10 @@ export const api = {
     model?: string | null;
     temporary?: boolean;
     cwd?: string | null;
+    /** Presence of this object asks the server to create the worktree before the task exists. */
+    worktree?: { enabled: boolean; baseBranch?: string | null };
   }) =>
-    request<{ session: Session }>('/api/sessions', {
+    request<{ session: Session; worktreeCreated: boolean; worktreeError: string | null }>('/api/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -128,10 +134,18 @@ export const api = {
       { method: 'PATCH', body: JSON.stringify(payload) },
     ),
 
-  deleteSession: (id: string) =>
-    request<{ ok: true; sessionId: string; projectId: string | null }>(`/api/sessions/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+  /**
+   * `deleteWorktree` defaults to false: deleting a task must not destroy uncommitted code
+   * (docs §6.6). Cleanup failures come back in `worktreeError` while the task stays deleted.
+   */
+  deleteSession: (id: string, payload: { deleteWorktree?: boolean } = {}) =>
+    request<{
+      ok: true;
+      sessionId: string;
+      projectId: string | null;
+      worktreeDeleted?: boolean;
+      worktreeError?: string | null;
+    }>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE', body: JSON.stringify(payload) }),
 
   sendMessage: (sessionId: string, content: string) =>
     request<{ runId: string; sessionId: string; messageId: string }>(
@@ -150,25 +164,73 @@ export const api = {
       `/api/projects/${encodeURIComponent(id)}/validate`,
     ),
 
-  getProjectTree: (id: string, dir = '') =>
-    request<DirListing>(`/api/projects/${encodeURIComponent(id)}/tree?path=${encodeURIComponent(dir)}`),
+  /* ---------- Worktrees (docs §7.3) ---------- */
 
-  readProjectFile: (id: string, filePath: string) =>
-    request<{ file: ProjectFile }>(
-      `/api/projects/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}`,
+  isGitRepo: (cwd: string) =>
+    request<{ isGit: boolean; repoRoot: string | null; error: string | null }>(
+      `/api/worktrees/git?cwd=${encodeURIComponent(cwd)}`,
     ),
 
-  getProjectChanges: (id: string) =>
-    request<ChangeSet>(`/api/projects/${encodeURIComponent(id)}/changes`),
+  listBranches: (cwd: string) =>
+    request<BranchList>(`/api/worktrees/branches?cwd=${encodeURIComponent(cwd)}`),
+
+  /** Only the 「拉取更新」 button fetches; opening the picker stays offline. */
+  fetchBranches: (cwd: string) =>
+    request<BranchList>(`/api/worktrees/branches/fetch`, { method: 'POST', body: JSON.stringify({ cwd }) }),
+
+  getWorktreeCount: (cwd: string) =>
+    request<{ count: number; repoCount: number; limit: number }>(
+      `/api/worktrees/count?cwd=${encodeURIComponent(cwd)}`,
+    ),
+
+  createWorktree: (payload: { repoCwd: string; baseBranch: string | null }) =>
+    request<WorktreeInfo>(`/api/worktrees`, { method: 'POST', body: JSON.stringify(payload) }),
+
+  deleteWorktree: (payload: { repoCwd: string; worktreePath: string; taskBranch: string }) =>
+    request<{ ok: true }>(`/api/worktrees`, { method: 'DELETE', body: JSON.stringify(payload) }),
+
+  getWorktreeStatus: (path: string) =>
+    request<WorktreeStatus>(`/api/worktrees/status?path=${encodeURIComponent(path)}`),
+
+  /**
+   * `sessionId` roots a worktree task's panel at its own checkout instead of the group folder
+   * (docs §6.7). Omit it for drafts and normal tasks.
+   */
+  getProjectTree: (id: string, dir = '', sessionId = '') =>
+    request<DirListing>(
+      `/api/projects/${encodeURIComponent(id)}/tree?path=${encodeURIComponent(dir)}${
+        sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''
+      }`,
+    ),
+
+  readProjectFile: (id: string, filePath: string, sessionId = '') =>
+    request<{ file: ProjectFile }>(
+      `/api/projects/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}${
+        sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''
+      }`,
+    ),
+
+  getProjectChanges: (id: string, sessionId = '') =>
+    request<ChangeSet>(
+      `/api/projects/${encodeURIComponent(id)}/changes${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`,
+    ),
 
   getProjectArtifacts: (id: string, sessionId?: string) =>
     request<{ artifacts: Artifact[] }>(
       `/api/projects/${encodeURIComponent(id)}/artifacts${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`,
     ),
 
-  updateSettings: (payload: { defaultHarnessId?: string; sidebar?: Partial<SidebarSettings> }) =>
-    request<{ settings: { defaultHarnessId: string; sidebar: SidebarSettings } }>('/api/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  updateSettings: (payload: {
+    defaultHarnessId?: string;
+    sidebar?: Partial<SidebarSettings>;
+    worktreeRoot?: string | null;
+    worktreeLimit?: number;
+  }) =>
+    request<{ settings: { defaultHarnessId: string; sidebar: SidebarSettings } & WorktreeSettings }>(
+      '/api/settings',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
 };

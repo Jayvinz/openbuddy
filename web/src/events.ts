@@ -277,12 +277,22 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
     }
     case 'settings:updated': {
       if (!evt.settings || typeof evt.settings !== 'object') return prev;
-      const next = evt.settings as { defaultHarnessId?: string; sidebar?: SidebarSettings };
+      const next = evt.settings as {
+        defaultHarnessId?: string;
+        sidebar?: SidebarSettings;
+        worktreeRoot?: string | null;
+        worktreeLimit?: number;
+      };
       return {
         ...prev,
         settings: {
-          defaultHarnessId: next.defaultHarnessId ?? prev.settings.defaultHarnessId,
-          sidebar: next.sidebar ?? prev.settings.sidebar,
+          ...prev.settings,
+          // Undefined means "unchanged"; `worktreeRoot` is legitimately `null`, so it must be
+          // copied through a key check rather than `??`.
+          ...(next.defaultHarnessId !== undefined ? { defaultHarnessId: next.defaultHarnessId } : {}),
+          ...(next.sidebar !== undefined ? { sidebar: next.sidebar } : {}),
+          ...(next.worktreeRoot !== undefined ? { worktreeRoot: next.worktreeRoot } : {}),
+          ...(next.worktreeLimit !== undefined ? { worktreeLimit: next.worktreeLimit } : {}),
         },
       };
     }

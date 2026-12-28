@@ -17,6 +17,14 @@ import {
   readProjectFile,
   statProjectFile,
 } from './workspace.js';
+import {
+  DEFAULT_WORKTREE_ROOT,
+  createWorktree,
+  deleteWorktree,
+  isGitRepo,
+  listBranches,
+  worktreeStatus,
+} from './worktree.js';
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const APP_VERSION = '0.1.0';
@@ -118,7 +126,7 @@ export async function createOpenBuddyServer({
         homeDir: os.homedir(),
         platform: process.platform,
       },
-      settings: { defaultHarnessId, sidebar: store.sidebarSettings },
+      settings: { defaultHarnessId, sidebar: store.sidebarSettings, ...store.worktreeSettings },
       harnesses,
       projects: store.listProjects(),
       sessions: store.listSessions(),
@@ -365,12 +373,43 @@ export async function createOpenBuddyServer({
       const body = req.body || {};
       // `projectId: null` is valid: ungrouped tasks live in the "recent" section.
       const projectId = body.projectId ? String(body.projectId) : null;
-      if (projectId && !store.getProject(projectId)) throw new HttpError(404, '分组不存在');
+      const project = projectId ? store.getProject(projectId) : null;
+      if (projectId && !project) throw new HttpError(404, '分组不存在');
       if (!projectId && !body.cwd) throw new HttpError(400, '未指定分组时必须提供工作目录');
 
       let cwd = null;
       if (body.cwd) {
         cwd = canonicalDir(body.cwd, { create: false }).path;
+      } else if (project) {
+        cwd = primaryFolderPath(project);
+      }
+
+      // Worktree is created *here*, at send time, and in the same request that creates the task:
+      // a separate call would leave an orphan checkout whenever the task insert failed.
+      let worktree = null;
+      let worktreeError = null;
+      const wantsWorktree =
+        body.worktree !== undefined &&
+        body.worktree !== null &&
+        (typeof body.worktree !== 'object' || body.worktree.enabled !== false);
+      if (wantsWorktree) {
+        const repoCwd = String(body.worktree?.repoCwd || cwd || '').trim();
+        const counts = worktreeCounts(repoCwd && path.isAbsolute(repoCwd) ? repoCwd : null);
+        try {
+          if (counts.count >= counts.limit) {
+            throw new HttpError(409, '已达关联 Worktree 工作区上限，请先清理闲置 Worktree 后再使用。');
+          }
+          const result = await createWorktree({
+            repoCwd,
+            baseBranch: body.worktree?.baseBranch || null,
+            root: worktreeRootFor(),
+          });
+          worktree = { ...result, sourceCwd: repoCwd };
+        } catch (error) {
+          // Failure never blocks the task: it degrades to a normal task and the client toasts
+          // 「Worktree 创建失败，已回退为普通任务。」(docs §6.1 step ④).
+          worktreeError = error?.message || 'Worktree 创建失败';
+        }
       }
 
       const harnesses = await probeAll();
@@ -388,9 +427,10 @@ export async function createOpenBuddyServer({
         handle,
         temporary: Boolean(body.temporary),
         cwd,
+        worktree,
       });
       publish('session:created', { session });
-      res.status(201).json({ session });
+      res.status(201).json({ session, worktreeError, worktreeCreated: Boolean(worktree) });
     }),
   );
 
@@ -445,9 +485,28 @@ export async function createOpenBuddyServer({
           /* ignore */
         }
       }
+      // `deleteWorktree` is opt-in and defaults to false (docs §6.6): deleting the task must not
+      // destroy uncommitted code. The record is removed first, so a cleanup failure leaves files
+      // on disk rather than a task pointing at a deleted directory.
+      const wantsCleanup =
+        req.body?.deleteWorktree === true || String(req.query.deleteWorktree || '') === 'true';
+      const worktree = session.worktree;
       const removed = store.deleteSession(session.id);
       publish('session:deleted', removed);
-      res.json({ ok: true, ...removed });
+
+      let worktreeError = null;
+      if (wantsCleanup && worktree?.worktreePath) {
+        try {
+          await deleteWorktree({
+            repoCwd: worktree.sourceCwd,
+            worktreePath: worktree.worktreePath,
+            taskBranch: worktree.taskBranch,
+          });
+        } catch (error) {
+          worktreeError = error?.message || 'Worktree 清理失败';
+        }
+      }
+      res.json({ ok: true, ...removed, worktreeDeleted: Boolean(wantsCleanup && !worktreeError), worktreeError });
     }),
   );
 
@@ -464,6 +523,108 @@ export async function createOpenBuddyServer({
     '/api/sessions/:id/stop',
     asyncRoute(async (req, res) => {
       res.json(runs.stop(req.params.id));
+    }),
+  );
+
+  // ---------- Worktrees ----------
+  // A task worktree is created *when the message is sent*, never when the switch is flipped
+  // (docs §6.7): a cancelled draft must not leave an orphan directory behind.
+
+  /** Absolute existing directory, or 400. Guards every git call against a relative cwd. */
+  function requireRepoDir(raw) {
+    const input = String(raw ?? '').trim();
+    if (!input) throw new HttpError(400, '请提供工作目录');
+    if (!path.isAbsolute(input)) throw new HttpError(400, '[WorktreeTask] repoCwd must be an absolute path');
+    if (!isDirectory(input)) throw new HttpError(400, '工作目录不存在或不是文件夹');
+    return input;
+  }
+
+  function worktreeRootFor() {
+    return store.worktreeSettings.worktreeRoot || DEFAULT_WORKTREE_ROOT;
+  }
+
+  function worktreeCounts(repoCwd = null) {
+    const limit = store.worktreeSettings.worktreeLimit;
+    const all = store.listWorktreeSessions();
+    const key = repoCwd ? folderKey(repoCwd) : null;
+    const repoCount = key
+      ? all.filter((session) => session.worktree?.sourceCwd && folderKey(session.worktree.sourceCwd) === key).length
+      : all.length;
+    return { count: all.length, repoCount, limit };
+  }
+
+  // Is this folder a git repo? Drives whether the Worktree switch can be enabled at all.
+  app.get(
+    '/api/worktrees/git',
+    asyncRoute(async (req, res) => {
+      const cwd = String(req.query.cwd || '').trim();
+      if (!cwd) return res.json({ isGit: false, error: '请提供工作目录' });
+      if (!path.isAbsolute(cwd)) throw new HttpError(400, '[WorktreeTask] repoCwd must be an absolute path');
+      res.json(await isGitRepo(cwd));
+    }),
+  );
+
+  app.get(
+    '/api/worktrees/branches',
+    asyncRoute(async (req, res) => {
+      const cwd = requireRepoDir(req.query.cwd);
+      res.json(await listBranches(cwd));
+    }),
+  );
+
+  // Only `fetch` (the 「拉取更新」 button) touches the network; opening the picker stays offline.
+  app.post(
+    '/api/worktrees/branches/fetch',
+    asyncRoute(async (req, res) => {
+      const cwd = requireRepoDir(req.body?.cwd || req.query.cwd);
+      res.json(await listBranches(cwd, { fetch: true }));
+    }),
+  );
+
+  app.get(
+    '/api/worktrees/count',
+    asyncRoute(async (req, res) => {
+      const cwd = String(req.query.cwd || '').trim();
+      res.json(worktreeCounts(cwd && path.isAbsolute(cwd) ? cwd : null));
+    }),
+  );
+
+  app.post(
+    '/api/worktrees',
+    asyncRoute(async (req, res) => {
+      const repoCwd = requireRepoDir(req.body?.repoCwd);
+      const counts = worktreeCounts(repoCwd);
+      if (counts.count >= counts.limit) {
+        throw new HttpError(409, '已达关联 Worktree 工作区上限，请先清理闲置 Worktree 后再使用。');
+      }
+      const created = await createWorktree({
+        repoCwd,
+        baseBranch: req.body?.baseBranch,
+        root: worktreeRootFor(),
+      });
+      res.status(201).json(created);
+    }),
+  );
+
+  app.delete(
+    '/api/worktrees',
+    asyncRoute(async (req, res) => {
+      const body = req.body || {};
+      res.json(
+        await deleteWorktree({
+          repoCwd: body.repoCwd,
+          worktreePath: body.worktreePath,
+          taskBranch: body.taskBranch,
+        }),
+      );
+    }),
+  );
+
+  // Uncommitted-change summary shown inside the delete confirmation (docs §6.6).
+  app.get(
+    '/api/worktrees/status',
+    asyncRoute(async (req, res) => {
+      res.json(await worktreeStatus(String(req.query.path || '').trim()));
     }),
   );
 
@@ -500,13 +661,25 @@ export async function createOpenBuddyServer({
         patch.defaultHarnessId = id;
       }
 
+      let sidebar = store.sidebarSettings;
       if (body.sidebar !== undefined && body.sidebar !== null && typeof body.sidebar === 'object') {
-        patch.sidebar = store.updateSidebarSettings(body.sidebar);
-      } else {
+        sidebar = store.updateSidebarSettings(body.sidebar);
+      }
+
+      if (body.worktreeRoot !== undefined || body.worktreeLimit !== undefined) {
+        patch.worktree = store.updateWorktreeSettings({
+          ...(body.worktreeRoot !== undefined ? { worktreeRoot: body.worktreeRoot } : {}),
+          ...(body.worktreeLimit !== undefined ? { worktreeLimit: body.worktreeLimit } : {}),
+        });
+      } else if (!patch.sidebar) {
         store.persist();
       }
 
-      const settings = { defaultHarnessId: store.state.settings.defaultHarnessId, sidebar: store.sidebarSettings };
+      const settings = {
+        defaultHarnessId: store.state.settings.defaultHarnessId,
+        sidebar,
+        ...store.worktreeSettings,
+      };
       publish('settings:updated', { settings });
       res.json({ settings });
     }),
@@ -519,7 +692,15 @@ export async function createOpenBuddyServer({
     return project;
   }
 
-  function projectRoot(project) {
+  function projectRoot(project, sessionId = null) {
+    // A worktree task runs in its own checkout, so the panel must be rooted there — otherwise
+    // 「文件夹 / 变更 / 产物」 would show the untouched source tree (docs §6.7 last paragraph).
+    if (sessionId) {
+      const session = store.getSession(String(sessionId));
+      if (session && session.projectId && session.projectId === project.id && session.worktree?.worktreePath) {
+        if (isDirectory(session.worktree.worktreePath)) return session.worktree.worktreePath;
+      }
+    }
     // Multi-folder groups are rooted at the primary folder for every workspace view.
     const root = primaryFolderPath(project);
     if (!root || !isDirectory(root)) {
@@ -528,12 +709,17 @@ export async function createOpenBuddyServer({
     return root;
   }
 
+  /** Session id from the query string, used to pick a worktree root when present. */
+  function rootFor(req, project) {
+    return projectRoot(project, typeof req.query.sessionId === 'string' ? req.query.sessionId : null);
+  }
+
   // Folder view: one directory level inside the project.
   app.get(
     '/api/projects/:id/tree',
     asyncRoute(async (req, res) => {
       const project = requireProject(req.params.id);
-      const listing = listDirectory(projectRoot(project), req.query.path || '');
+      const listing = listDirectory(rootFor(req, project), req.query.path || '');
       res.json(listing);
     }),
   );
@@ -543,7 +729,7 @@ export async function createOpenBuddyServer({
     '/api/projects/:id/file',
     asyncRoute(async (req, res) => {
       const project = requireProject(req.params.id);
-      const file = readProjectFile(projectRoot(project), req.query.path);
+      const file = readProjectFile(rootFor(req, project), req.query.path);
       if (file.kind === 'image') {
         file.rawUrl = `/api/projects/${encodeURIComponent(project.id)}/raw?path=${encodeURIComponent(file.path)}&v=${file.mtimeMs}`;
       }
@@ -557,7 +743,7 @@ export async function createOpenBuddyServer({
     '/api/projects/:id/raw',
     asyncRoute(async (req, res) => {
       const project = requireProject(req.params.id);
-      const info = statProjectFile(projectRoot(project), req.query.path);
+      const info = statProjectFile(rootFor(req, project), req.query.path);
       if (!info.isImage) throw new HttpError(415, '该接口仅用于预览图片文件');
       res.setHeader('Content-Type', info.mime);
       res.setHeader('Cache-Control', 'no-cache');
@@ -589,7 +775,7 @@ export async function createOpenBuddyServer({
     '/api/projects/:id/changes',
     asyncRoute(async (req, res) => {
       const project = requireProject(req.params.id);
-      res.json(await gitChanges(projectRoot(project)));
+      res.json(await gitChanges(rootFor(req, project)));
     }),
   );
 
@@ -603,7 +789,7 @@ export async function createOpenBuddyServer({
       // An ungrouped session (projectId === null) may still contribute artifacts while the user
       // is looking at the folder it ran in, so only reject a *foreign* group's session.
       if (session && session.projectId && session.projectId !== project.id) session = null;
-      const artifacts = await collectArtifacts(projectRoot(project), session);
+      const artifacts = await collectArtifacts(projectRoot(project, session?.id ?? null), session);
       res.json({ artifacts });
     }),
   );

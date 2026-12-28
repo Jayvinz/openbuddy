@@ -9,6 +9,8 @@ import {
   migrateStateToV2,
   normalizeFolders,
   normalizeSidebar,
+  normalizeWorktreeInfo,
+  normalizeWorktreeSettings,
   primaryFolderPath,
   validateGroupName,
 } from './schema.js';
@@ -411,6 +413,18 @@ export class Store {
     return next;
   }
 
+  get worktreeSettings() {
+    return normalizeWorktreeSettings(this.state.settings);
+  }
+
+  updateWorktreeSettings(patch = {}) {
+    const next = normalizeWorktreeSettings({ ...this.worktreeSettings, ...patch });
+    this.state.settings.worktreeRoot = next.worktreeRoot;
+    this.state.settings.worktreeLimit = next.worktreeLimit;
+    this.persist();
+    return next;
+  }
+
   // ---------- Sessions ----------
 
   listSessions() {
@@ -433,10 +447,36 @@ export class Store {
     return project ? primaryFolderPath(project) : null;
   }
 
-  createSession({ projectId = null, harnessId, model = null, handle = null, temporary = false, cwd = null } = {}) {
+  /**
+   * The directory a task *belongs to* for grouping purposes (docs §6.3).
+   *
+   * A worktree task runs in `.../Worktrees/<repo>/<name>`, which belongs to none of the group's
+   * folders — anchoring on it would drop the task into "最近". `sourceCwd` is the original primary
+   * folder and never changes when the task is moved.
+   */
+  resolveOwnerCwd(session) {
+    if (!session) return null;
+    return session.worktree?.sourceCwd || this.resolveSessionCwd(session);
+  }
+
+  /** Every worktree task across all groups (drives the count/limit check). */
+  listWorktreeSessions() {
+    return this.state.sessions.filter((session) => Boolean(session.worktree?.worktreePath));
+  }
+
+  createSession({
+    projectId = null,
+    harnessId,
+    model = null,
+    handle = null,
+    temporary = false,
+    cwd = null,
+    worktree = null,
+  } = {}) {
     const project = projectId ? this.getProject(projectId) : null;
     if (projectId && !project) throw new HttpError(404, '分组不存在');
 
+    const info = normalizeWorktreeInfo(worktree);
     const now = nowIso();
     const session = {
       id: newId('ses'),
@@ -448,8 +488,9 @@ export class Store {
       handleConfirmed: false,
       needsContext: false,
       temporary: Boolean(temporary),
-      cwd: cwd || (project ? primaryFolderPath(project) : null),
-      worktree: null,
+      // `worktreePath` is authoritative: the kernel must start inside the checkout.
+      cwd: info?.worktreePath || cwd || (project ? primaryFolderPath(project) : null),
+      worktree: info,
       pinned: false,
       pinOrder: null,
       archivedAt: null,

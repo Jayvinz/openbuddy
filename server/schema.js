@@ -24,6 +24,11 @@ export const RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
 export const SECTION_KEYS = ['pinned', 'recent', 'groups'];
 
+/** Hard ceiling for task worktrees (docs §6.5). Reaching it disables the switch. */
+export const DEFAULT_WORKTREE_LIMIT = 50;
+export const MIN_WORKTREE_LIMIT = 1;
+export const MAX_WORKTREE_LIMIT = 200;
+
 export const DEFAULT_SIDEBAR = () => ({
   groupSortMode: 'updatedAt',
   hideOtherSectionsInRecent: true,
@@ -32,10 +37,29 @@ export const DEFAULT_SIDEBAR = () => ({
 
 export const EMPTY_STATE = () => ({
   version: SCHEMA_VERSION,
-  settings: { defaultHarnessId: 'omp', sidebar: DEFAULT_SIDEBAR() },
+  settings: { defaultHarnessId: 'omp', sidebar: DEFAULT_SIDEBAR(), worktreeRoot: null, worktreeLimit: DEFAULT_WORKTREE_LIMIT },
   projects: [],
   sessions: [],
 });
+
+/**
+ * Normalize worktree settings.
+ *
+ * `worktreeRoot` is `null` when the user has not overridden the default (`~/WorkBuddy/Worktrees`),
+ * so the default keeps following the home directory instead of being frozen at first launch.
+ */
+export function normalizeWorktreeSettings(raw) {
+  const input = raw && typeof raw === 'object' ? raw : {};
+  const root = typeof input.worktreeRoot === 'string' ? input.worktreeRoot.trim() : '';
+  const limit = Number(input.worktreeLimit);
+  return {
+    worktreeRoot: root || null,
+    worktreeLimit:
+      Number.isFinite(limit) && limit >= MIN_WORKTREE_LIMIT
+        ? Math.min(MAX_WORKTREE_LIMIT, Math.round(limit))
+        : DEFAULT_WORKTREE_LIMIT,
+  };
+}
 
 /** Compare key for folder paths: case-insensitive on Windows, tolerant of separators. */
 export function folderKey(rawPath) {
@@ -153,6 +177,30 @@ export function primaryFolderPath(project) {
   return primary?.path || project.path || null;
 }
 
+/**
+ * Normalize a session's worktree record (docs §7.4).
+ *
+ * It is stored on the session — not in a localStorage side map like WorkBuddy — because clearing
+ * browser storage must never make a worktree task fall out of its group.
+ *
+ * @returns {{ sourceCwd: string, worktreePath: string, taskBranch: string, baseBranch: string }|null}
+ */
+export function normalizeWorktreeInfo(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const sourceCwd = String(raw.sourceCwd ?? '').trim();
+  const worktreePath = String(raw.worktreePath ?? '').trim();
+  const taskBranch = String(raw.taskBranch ?? '').trim();
+  // All three are load-bearing: without sourceCwd the task loses its group anchor, without
+  // worktreePath the kernel has nowhere to run.
+  if (!sourceCwd || !worktreePath || !taskBranch) return null;
+  return {
+    sourceCwd,
+    worktreePath,
+    taskBranch,
+    baseBranch: String(raw.baseBranch ?? '').trim(),
+  };
+}
+
 export function normalizeSidebar(raw) {
   const defaults = DEFAULT_SIDEBAR();
   const input = raw && typeof raw === 'object' ? raw : {};
@@ -240,6 +288,7 @@ export function migrateStateToV2(parsed) {
       // surfaces in "recent" instead of disappearing.
       const projectId = owner ? session.projectId : null;
       const fallbackCwd = owner ? primaryFolderPath(owner) : null;
+      const worktree = normalizeWorktreeInfo(session.worktree);
       return {
         model: null,
         handle: null,
@@ -247,8 +296,9 @@ export function migrateStateToV2(parsed) {
         messages: [],
         ...session,
         projectId,
-        cwd: session.cwd || fallbackCwd || null,
-        worktree: session.worktree ?? null,
+        // A worktree task always runs in its own checkout, even if `cwd` was edited by hand.
+        cwd: worktree?.worktreePath || session.cwd || fallbackCwd || null,
+        worktree,
         pinned: Boolean(session.pinned),
         pinOrder: Number.isFinite(session.pinOrder) ? session.pinOrder : null,
         archivedAt: session.archivedAt ?? null,
@@ -276,6 +326,7 @@ export function migrateStateToV2(parsed) {
       settings: {
         defaultHarnessId: String(settingsRaw.defaultHarnessId || 'omp'),
         sidebar: normalizeSidebar(settingsRaw.sidebar),
+        ...normalizeWorktreeSettings(settingsRaw),
       },
       projects,
       sessions,
