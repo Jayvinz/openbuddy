@@ -598,6 +598,21 @@ export class Store {
   }
 
   /**
+   * Archive or restore a task (docs §3.11). An archived task leaves every sidebar section but
+   * keeps its transcript, so restoring is lossless.
+   *
+   * `updatedAt` is deliberately left alone: archiving is not activity, and bumping it would make
+   * a restored task jump to the top of its group as if it had just run.
+   */
+  setSessionArchived(id, archived) {
+    const session = this.getSession(id);
+    if (!session) throw new HttpError(404, '会话不存在');
+    session.archivedAt = archived ? session.archivedAt || nowIso() : null;
+    this.persist();
+    return session;
+  }
+
+  /**
    * Update the lifecycle status used by the status filter (docs §3.10).
    * Returns the new value so callers can decide whether to publish a `session:updated` event.
    */

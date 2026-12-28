@@ -6535,3 +6535,362 @@ body.rp-resizing {
   color: var(--ink-4);
   font-style: italic;
 }
+
+/* ==========================================================================
+   Batch operations (docs §3.11)
+   Toolbar entries, the checkbox row, and the bar that replaces the footer.
+   ========================================================================== */
+
+.sidebar-archived-btn {
+  position: relative;
+}
+
+.sidebar-archived-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 99px;
+  background: var(--ink-3);
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+}
+
+/* ---------- selectable rows ---------- */
+
+.session-row.is-batch {
+  gap: 2px;
+  cursor: pointer;
+  border-radius: 8px;
+}
+
+.session-row.is-batch:hover {
+  background: var(--surface-muted);
+}
+
+.session-row.is-batch.is-selected {
+  background: var(--accent-soft);
+}
+
+.session-row.is-batch.is-batch-disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.session-row.is-batch.is-batch-disabled:hover {
+  background: transparent;
+}
+
+.session-batch-check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  padding-left: 6px;
+}
+
+.session-main.is-static {
+  cursor: inherit;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 6px 0 0;
+}
+
+/* The shared checkbox mark: a span, so rows stay keyboard/pointer clickable end to end. */
+.batch-checkbox {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.5px solid #c3bdb1;
+  background: #fff;
+  color: #fff;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.batch-checkbox.is-checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.batch-checkbox.is-indeterminate {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.batch-checkbox.is-disabled {
+  border-color: var(--line);
+  background: var(--surface-muted);
+}
+
+.batch-dash {
+  width: 7px;
+  height: 2px;
+  border-radius: 1px;
+  background: #fff;
+}
+
+/* The real input stays in the DOM for keyboard + a11y, but is visually replaced. */
+.batch-checkbox-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.batch-select-all,
+.group-batch-check {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.batch-select-all.is-disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.batch-select-all-text {
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.batch-select-all-count {
+  color: var(--ink-4);
+  font-size: 12px;
+}
+
+.group-batch-check {
+  flex: none;
+  padding-left: 6px;
+}
+
+/* ---------- the bar ---------- */
+
+.batch-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.batch-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.batch-exit {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+.batch-exit:hover:not(:disabled) {
+  background: var(--surface-muted);
+  color: var(--ink);
+}
+
+.batch-exit:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-action {
+  flex: 1;
+  height: 32px;
+  font-size: 12.5px;
+}
+
+.batch-action.is-danger {
+  color: var(--danger);
+  border-color: #e2c3be;
+}
+
+.batch-action.is-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.batch-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.batch-progress-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.batch-cancel {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.batch-hint {
+  margin: 0;
+  color: var(--ink-4);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* ---------- archived tasks ---------- */
+
+.archive-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-muted);
+  color: var(--ink-4);
+}
+
+.archive-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.archive-total {
+  flex: none;
+  color: var(--ink-4);
+  font-size: 11.5px;
+}
+
+.archive-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: min(52vh, 420px);
+  overflow-y: auto;
+}
+
+.archive-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 34px 0;
+  color: var(--ink-4);
+}
+
+.archive-empty p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.archive-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #fff;
+}
+
+.archive-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.archive-row-title {
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 12.8px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.archive-row-meta {
+  color: var(--ink-4);
+  font-size: 11px;
+}
+
+.archive-row-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.archive-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: #fff;
+  color: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.archive-action:hover {
+  background: var(--surface-muted);
+  color: var(--ink);
+}
+
+.archive-action.is-danger {
+  border-color: #e2c3be;
+  color: var(--danger);
+}
+
+.archive-action.is-danger:hover {
+  background: var(--danger-soft);
+}

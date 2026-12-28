@@ -49,6 +49,24 @@ export function normalizeSessionStatus(raw) {
   return SESSION_STATUSES.includes(value) ? value : 'pending';
 }
 
+/**
+ * "Not settled yet", so a batch action must leave the task alone (docs §3.11).
+ *
+ * WorkBuddy also counts `pending` here, but its `pending` means "queued to run". In OpenBuddy
+ * `pending` is the status a task is born with and keeps until its first turn, so copying that
+ * rule literally would make brand-new tasks permanently un-batchable — they can be neither
+ * archived nor deleted. `pending` is therefore settled here, and a live run is detected through
+ * `runs.isRunning()` instead.
+ *
+ * Mirrors `IN_FLIGHT` in `web/src/sidebar-batch.ts`; both sides must agree or the server rejects
+ * rows the UI let the user pick.
+ */
+export const IN_FLIGHT_STATUSES = ['working', 'planning'];
+
+export function isInFlightStatus(raw) {
+  return IN_FLIGHT_STATUSES.includes(normalizeSessionStatus(raw));
+}
+
 export const DEFAULT_SIDEBAR = () => ({
   groupSortMode: 'updatedAt',
   hideOtherSectionsInRecent: true,

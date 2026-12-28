@@ -127,7 +127,15 @@ export const api = {
 
   updateSession: (
     id: string,
-    payload: { title?: string; harnessId?: string; model?: string | null; projectId?: string | null; pinned?: boolean },
+    payload: {
+      title?: string;
+      harnessId?: string;
+      model?: string | null;
+      projectId?: string | null;
+      pinned?: boolean;
+      /** Archive / restore (docs §3.11). */
+      archived?: boolean;
+    },
   ) =>
     request<{ session: SessionMeta; harnessChanged: boolean; contextMigrated: boolean }>(
       `/api/sessions/${encodeURIComponent(id)}`,
@@ -146,6 +154,16 @@ export const api = {
       worktreeDeleted?: boolean;
       worktreeError?: string | null;
     }>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE', body: JSON.stringify(payload) }),
+
+  /**
+   * Batch archive / delete (docs §3.11). One request per task: the caller owns concurrency,
+   * progress and cancellation, and a mid-batch abort must leave finished tasks committed.
+   */
+  batchSessions: (action: 'archive' | 'delete', ids: string[]) =>
+    request<{ ok: true; action: string; results: { id: string; success: boolean; error?: string }[] }>(
+      '/api/sessions/batch',
+      { method: 'POST', body: JSON.stringify({ action, ids }) },
+    ),
 
   sendMessage: (sessionId: string, content: string) =>
     request<{ runId: string; sessionId: string; messageId: string }>(

@@ -14,6 +14,9 @@ import {
   worktreeDirtyWarning,
 } from './worktree-rules';
 import { EMPTY_FILTER, type TaskFilterState } from './sidebar-filter';
+import { runBatchOperation, summarizeBatch, type BatchAction } from './sidebar-batch';
+import { batchConfirmCopy } from './components/BatchBar';
+import { ArchivedTasksModal } from './components/ArchivedTasksModal';
 import { BrandMark } from './components/BrandMark';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal } from './components/Modals';
@@ -124,6 +127,8 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   /** Status/date filter (docs §3.10); lives here so it survives sidebar re-renders. */
   const [taskFilter, setTaskFilter] = useState<TaskFilterState>(EMPTY_FILTER);
+  /** "已归档的任务" browser (docs §3.11); batch archive is only reversible through this. */
+  const [archivedOpen, setArchivedOpen] = useState(false);
   /** Draft-time Worktree probe result for the group's primary folder (docs §6.4). */
   const [worktreeProbe, setWorktreeProbe] = useState<{
     cwd: string;
@@ -699,6 +704,94 @@ export default function App() {
     }
   };
 
+  // ---------- batch operations (docs §3.11) ----------
+  /**
+   * One confirmation, then a per-task fan-out with progress and cancellation.
+   *
+   * The count in the dialog and the ids actually touched are the same list: the caller passes the
+   * ids it already filtered by visibility and selectability, so a task that started running in the
+   * meantime is rejected by the server rather than silently skipped.
+   */
+  const handleBatchAction = (
+    action: BatchAction,
+    ids: string[],
+    hooks: { signal: AbortSignal; onProgress: (completed: number, total: number) => void },
+  ): Promise<void> =>
+    new Promise((resolve) => {
+      const copy = batchConfirmCopy(action, ids.length);
+      setConfirm({
+        title: copy.title,
+        description: copy.content,
+        confirmLabel: copy.okLabel,
+        action: async () => {
+          setConfirm(null);
+          if (ids.length === 0) {
+            resolve();
+            return;
+          }
+          try {
+            const result = await runBatchOperation({
+              action,
+              sessions: ids.map((id) => ({ id })),
+              signal: hooks.signal,
+              onProgress: hooks.onProgress,
+              worker: async (session) => {
+                const res = await api.batchSessions(action, [session.id]);
+                const row = res.results[0];
+                return { success: Boolean(row?.success) };
+              },
+            });
+            const toast = summarizeBatch(result, hooks.signal.aborted);
+            // `warning` (partial success) has no dedicated toast tone; it reads as an error
+            // because the user has tasks that did NOT get archived or deleted.
+            const tone: ToastTone =
+              toast.tone === 'success' ? 'success' : toast.tone === 'info' ? 'info' : 'error';
+            pushToast(toast.message, tone);
+          } catch (error) {
+            pushToast(errorMessage(error), 'error');
+          } finally {
+            resolve();
+          }
+        },
+      });
+    });
+
+  const archivedCount = useMemo(
+    () => state?.sessions.filter((session) => Boolean(session.archivedAt)).length ?? 0,
+    [state?.sessions],
+  );
+
+  /** Restore or permanently delete one archived task. */
+  const handleRestoreSession = async (session: Session) => {
+    try {
+      const res = await api.updateSession(session.id, { archived: false });
+      setState((prev) =>
+        prev ? applyEvent(prev, { type: 'session:updated', session: res.session, harnessChanged: false, contextMigrated: false }) : prev,
+      );
+      pushToast('任务已恢复', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  const handleDeleteArchived = (session: Session) => {
+    setConfirm({
+      title: '永久删除任务',
+      description: `将永久删除「${session.title}」及其全部对话记录，此操作无法恢复。`,
+      confirmLabel: '永久删除',
+      action: async () => {
+        try {
+          await api.deleteSession(session.id);
+          pushToast('任务已删除', 'success');
+        } catch (error) {
+          pushToast(errorMessage(error), 'error');
+        } finally {
+          setConfirm(null);
+        }
+      },
+    });
+  };
+
   // ---------- sessions ----------
   /**
    * Three-layer delete confirmation (docs §6.6).
@@ -1070,6 +1163,9 @@ export default function App() {
         onOpenSearch={() => setSearchOpen(true)}
         filter={taskFilter}
         onFilterChange={setTaskFilter}
+        archivedCount={archivedCount}
+        onOpenArchived={() => setArchivedOpen(true)}
+        onBatchAction={handleBatchAction}
         onOpenKernelManager={() => setKernelManagerOpen(true)}
         onRenameProject={(project) => setRenameProject(project)}
         onEditProject={(project) => setGroupEditor({ project })}
@@ -1239,6 +1335,14 @@ export default function App() {
         activeRuns={state?.activeRuns ?? {}}
         onClose={() => setSearchOpen(false)}
         onOpen={handleOpenSearchHit}
+      />
+      <ArchivedTasksModal
+        open={archivedOpen}
+        sessions={state?.sessions ?? []}
+        projects={state?.projects ?? []}
+        onClose={() => setArchivedOpen(false)}
+        onRestore={(session) => void handleRestoreSession(session)}
+        onDelete={handleDeleteArchived}
       />
       <ConfirmDialog
         open={Boolean(confirm)}

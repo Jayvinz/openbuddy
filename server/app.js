@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Store } from './store.js';
-import { MAX_FOLDERS, folderKey, primaryFolderPath } from './schema.js';
+import { MAX_FOLDERS, folderKey, isInFlightStatus, primaryFolderPath } from './schema.js';
 import { RunManager } from './runs.js';
 import { HttpError, nowIso } from './util.js';
 import { getAdapter, pickDefaultHarness, probeAll } from './harnesses/index.js';
@@ -463,6 +463,22 @@ export async function createOpenBuddyServer({
       // Explicit "move to group": `null` detaches into the recent section.
       if (body.projectId !== undefined) patch.projectId = body.projectId ? String(body.projectId) : null;
 
+      // Archive / restore (docs §3.11). Handled before `updateSession` because archiving must not
+      // count as activity.
+      if (body.archived !== undefined) {
+        const updated = store.setSessionArchived(session.id, Boolean(body.archived));
+        publish('session:updated', {
+          session: store.sessionMeta(updated),
+          harnessChanged: false,
+          contextMigrated: Boolean(updated.needsContext),
+        });
+        res.json({
+          session: store.sessionMeta(updated),
+          harnessChanged: false,
+          contextMigrated: Boolean(updated.needsContext),
+        });
+        return;
+      }
       const updated = store.updateSession(session.id, patch);
       publish('session:updated', {
         session: store.sessionMeta(updated),
@@ -507,6 +523,57 @@ export async function createOpenBuddyServer({
         }
       }
       res.json({ ok: true, ...removed, worktreeDeleted: Boolean(wantsCleanup && !worktreeError), worktreeError });
+    }),
+  );
+
+  /**
+   * Batch archive / delete (docs §3.11).
+   *
+   * One request per *task* rather than one for the whole batch: the client owns the concurrency
+   * limit, cancellation and progress, and a mid-batch abort must leave the already-finished tasks
+   * committed. Doing it server-side would make "cancel" mean "keep going anyway".
+   */
+  app.post(
+    '/api/sessions/batch',
+    asyncRoute(async (req, res) => {
+      const body = req.body || {};
+      const action = String(body.action || '');
+      if (action !== 'archive' && action !== 'delete') throw new HttpError(400, '未知的批量操作');
+      const ids = Array.isArray(body.ids) ? body.ids.map((id) => String(id)) : [];
+      if (ids.length === 0) throw new HttpError(400, '没有可执行的任务，请重新选择');
+
+      const results = [];
+      for (const id of ids) {
+        const session = store.getSession(id);
+        if (!session) {
+          // Already gone: report it as a failure instead of 404-ing the whole batch.
+          results.push({ id, success: false, error: '会话不存在' });
+          continue;
+        }
+        // A task that started running after selection must not be archived or deleted silently.
+        if (runs.isRunning(id) || isInFlightStatus(session.status)) {
+          results.push({ id, success: false, error: '该任务正在运行中，请结束后再操作' });
+          continue;
+        }
+
+        try {
+          if (action === 'archive') {
+            const updated = store.setSessionArchived(id, true);
+            publish('session:updated', {
+              session: store.sessionMeta(updated),
+              harnessChanged: false,
+              contextMigrated: Boolean(updated.needsContext),
+            });
+          } else {
+            const removed = store.deleteSession(id);
+            publish('session:deleted', removed);
+          }
+          results.push({ id, success: true });
+        } catch (error) {
+          results.push({ id, success: false, error: error?.message || '操作失败' });
+        }
+      }
+      res.json({ ok: true, action, results });
     }),
   );
 

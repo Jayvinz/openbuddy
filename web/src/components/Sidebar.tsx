@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  Check,
   ChevronDown,
   Copy,
   Folder,
@@ -7,6 +9,7 @@ import {
   Filter,
   FolderPlus,
   GitBranch,
+  ListChecks,
   Loader2,
   MessageSquarePlus,
   MoreHorizontal,
@@ -25,7 +28,19 @@ import { BrandMark } from './BrandMark';
 import { kernelShortLabel } from './Kernel';
 import { countGroupTasks, isVisibleTask, listPinned, listRecent, sortGroups, tasksOfGroup } from '../sidebar-sections';
 import { filterTasks, hasFilter, describeFilter, type TaskFilterState } from '../sidebar-filter';
+import {
+  collectSelectableIds,
+  filterEffectiveSelection,
+  groupSelectState,
+  selectAllState,
+  selectableState,
+  toggleGroupSelectAll,
+  toggleSelectAll,
+  toggleSelection,
+  type BatchAction,
+} from '../sidebar-batch';
 import { TaskFilterMenu } from './TaskFilterMenu';
+import { BatchBar } from './BatchBar';
 import { edgePosition, pinnedKey, type DragPayload, type DropContext, type DropTarget } from '../sidebar-drag';
 
 /** Groups show a bounded slice first; the rest sits behind "显示更多" (docs §3.8). */
@@ -63,6 +78,15 @@ interface SidebarProps {
   onSetGroupSortMode: (mode: GroupSortMode) => void;
   onSetHideOtherInRecent: (hidden: boolean) => void;
   onDrop: (payload: DragPayload, target: DropTarget, ctx: DropContext) => void;
+  /** Archived tasks; shown behind the 已归档 entry so batch archive stays reversible. */
+  archivedCount: number;
+  onOpenArchived: () => void;
+  /** Confirms, then runs a batch action over the selected ids; resolves when it finishes. */
+  onBatchAction: (
+    action: BatchAction,
+    ids: string[],
+    hooks: { signal: AbortSignal; onProgress: (completed: number, total: number) => void },
+  ) => Promise<void>;
 }
 
 export function Sidebar({
@@ -90,6 +114,9 @@ export function Sidebar({
   onSetGroupSortMode,
   onSetHideOtherInRecent,
   onDrop,
+  archivedCount,
+  onOpenArchived,
+  onBatchAction,
 }: SidebarProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
@@ -138,6 +165,13 @@ export function Sidebar({
   );
   const [filterOpen, setFilterOpen] = useState(false);
   const filterAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  // Batch selection (docs §3.11). `null` means the mode is off; a Set (even empty) means it is on.
+  // Keeping "off" distinct from "on with nothing picked" is what lets the bar appear immediately.
+  const [batch, setBatch] = useState<{ selected: Set<string>; action: BatchAction | null } | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{ completed: number; total: number } | null>(null);
+  // Aborting is cooperative: the running batch checks this between tasks.
+  const batchAbortRef = useRef<AbortController | null>(null);
   const sessionsById = useMemo(() => new Map(state.sessions.map((s) => [s.id, s])), [state.sessions]);
   const projectById = useMemo(() => new Map(state.projects.map((p) => [p.id, p])), [state.projects]);
   const filterActive = hasFilter(filter);
@@ -148,6 +182,94 @@ export function Sidebar({
   const pinnedEntries = useMemo(() => listPinned(state.projects, state.sessions), [state.projects, state.sessions]);
 
   const availableCount = state.harnesses.filter((h) => h.available).length;
+
+  // ---------- batch selection (docs §3.11) ----------
+  const batchMode = batch !== null;
+  const batchSelected = batch?.selected ?? new Set<string>();
+  const batchOperating = Boolean(batch?.action);
+
+  /**
+   * Which tasks are visible right now, in render order. Select-all, group select and the
+   * confirm-dialog count all read from this: a batch action must never touch a row the user
+   * cannot see (filtered out, collapsed into a preview, or in another section).
+   */
+  const visibleTaskIds = useMemo(() => {
+    const ids: string[] = [];
+    const collect = (list: Session[]) => {
+      for (const session of list) if (isVisibleTask(session)) ids.push(session.id);
+    };
+    collect(recentTasks);
+    for (const project of projects) {
+      const expanded = Boolean(expandedPreview[project.id]);
+      const tasks = filterTasks(tasksOfGroup(state.sessions, project.id), filter);
+      collect(expanded ? tasks : tasks.slice(0, GROUP_PREVIEW_COUNT));
+    }
+    // Pinned tasks outside those lists can still be selected — they are on screen too.
+    for (const entry of pinnedEntries) {
+      if (entry.kind !== 'task') continue;
+      const session = sessionsById.get(entry.id);
+      if (session && isVisibleTask(session) && !ids.includes(session.id)) ids.push(session.id);
+    }
+    return [...new Set(ids)];
+  }, [recentTasks, projects, expandedPreview, filter, state.sessions, pinnedEntries, sessionsById]);
+
+  const visibleSessions = useMemo(
+    () => visibleTaskIds.map((id) => sessionsById.get(id)).filter((s): s is Session => Boolean(s)),
+    [visibleTaskIds, sessionsById],
+  );
+
+  const isSessionRunning = (id: string) => Boolean(state.activeRuns[id]);
+
+  const batchAllState = useMemo(
+    () => selectAllState(visibleSessions, batchSelected, isSessionRunning),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [visibleSessions, batchSelected, state.activeRuns],
+  );
+
+  /** Entering by right-click pre-selects that row when it is actionable. */
+  const enterBatch = (session?: Session) => {
+    if (session && selectableState(session, isSessionRunning(session.id)).selectable) {
+      setBatch({ selected: new Set([session.id]), action: null });
+      return;
+    }
+    setBatch({ selected: new Set(), action: null });
+  };
+
+  const exitBatch = () => {
+    if (batchOperating) return;
+    setBatch(null);
+    setBatchProgress(null);
+  };
+
+  const toggleTaskSelection = (session: Session) => {
+    if (!batch || batchOperating) return;
+    if (!selectableState(session, isSessionRunning(session.id)).selectable) return;
+    setBatch({ ...batch, selected: toggleSelection(batch.selected, session.id) });
+  };
+
+  const runBatch = async (action: BatchAction) => {
+    if (!batch || batchOperating) return;
+    // Re-derive from the live state: a task may have started running since it was picked.
+    const allowed = collectSelectableIds(visibleSessions, isSessionRunning);
+    const effective = filterEffectiveSelection(batch.selected, allowed);
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+    setBatch({ ...batch, action });
+    setBatchProgress({ completed: 0, total: effective.size });
+    try {
+      await onBatchAction(action, [...effective], {
+        signal: controller.signal,
+        onProgress: (completed, total) => setBatchProgress({ completed, total }),
+      });
+    } finally {
+      batchAbortRef.current = null;
+      setBatchProgress(null);
+      // Archived / deleted rows no longer exist in the list, so a kept selection would only
+      // produce a wrong "still running" tooltip. Clearing it also matches WorkBuddy, which exits
+      // the mode whenever at least one task succeeded.
+      setBatch((prev) => (prev ? { selected: new Set(), action: null } : prev));
+    }
+  };
 
   const handlePlus = (projectId: string) => {
     setCollapsedGroups((prev) => ({ ...prev, [projectId]: false }));
@@ -194,6 +316,28 @@ export function Sidebar({
     onDrop(payload, target, dropContext(payload));
   };
 
+  /**
+   * Esc leaves batch mode — but first clears the selection (docs §3.11, WorkBuddy's
+   * `useExitBatchOnEscape`). Leaving outright on the first Esc would throw away a careful
+   * multi-select, which is exactly what a user pressing Esc expects to survive.
+   */
+  useEffect(() => {
+    if (!batchMode) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // A confirm dialog handles its own Esc; do not also exit the mode underneath it.
+      if (document.querySelector('[data-confirm-open="true"], .modal-backdrop')) return;
+      if (batchOperating) return;
+      if (batchSelected.size > 0) {
+        setBatch((prev) => (prev ? { ...prev, selected: new Set() } : prev));
+        return;
+      }
+      setBatch(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [batchMode, batchOperating, batchSelected.size]);
+
   /** `true` when this row is the one currently being dragged (drives the lifted style). */
   const isDragging = (kind: DragPayload['kind'], id: string) => drag?.kind === kind && drag.id === id;
 
@@ -213,12 +357,63 @@ export function Sidebar({
     const key = pinnedKey('task', session.id);
     const isDropTarget = dropTarget?.type === 'pinned-edge' && dropTarget.key === key;
 
+    const selectability = selectableState(session, running);
+    const checked = batchSelected.has(session.id);
+    const rowClass = `session-row ${active ? 'active' : ''} ${running ? 'is-running' : ''} ${
+      isDragging('task', session.id) ? 'is-dragging' : ''
+    } ${batchMode ? 'is-batch' : ''} ${checked ? 'is-selected' : ''} ${
+      batchMode && !selectability.selectable ? 'is-batch-disabled' : ''
+    }`;
+
+    // In batch mode the whole row is a checkbox and the per-row actions step aside, matching
+    // WorkBuddy's `conversation-item--batch` (which hides rename/more on hover).
+    if (batchMode) {
+      return (
+        <div
+          key={session.id}
+          className={rowClass}
+          title={selectability.selectable ? undefined : (selectability.reason ?? undefined)}
+          onClick={() => toggleTaskSelection(session)}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            toggleTaskSelection(session);
+          }}
+          role="checkbox"
+          aria-checked={checked}
+          aria-disabled={!selectability.selectable}
+          tabIndex={0}
+          onKeyDown={(event) => {
+            if (event.key === ' ' || event.key === 'Enter') {
+              event.preventDefault();
+              toggleTaskSelection(session);
+            }
+          }}
+        >
+          <span className="session-batch-check">
+            <span
+              className={`batch-checkbox ${checked ? 'is-checked' : ''} ${
+                !selectability.selectable ? 'is-disabled' : ''
+              }`}
+            >
+              {checked ? <Check size={11} strokeWidth={3} /> : null}
+            </span>
+          </span>
+          <span className="session-main is-static">
+            {running ? (
+              <Loader2 size={13} className="session-spinner" />
+            ) : (
+              <span className="session-status-dot" style={{ background: harness?.accent || '#8a928d' }} />
+            )}
+            <span className="session-title">{session.title}</span>
+          </span>
+        </div>
+      );
+    }
+
     const row = (
       <div
         key={session.id}
-        className={`session-row ${active ? 'active' : ''} ${running ? 'is-running' : ''} ${
-          isDragging('task', session.id) ? 'is-dragging' : ''
-        }`}
+        className={rowClass}
         draggable
         onDragStart={startDrag({ kind: 'task', id: session.id })}
         onDragEnd={finishDrag}
@@ -339,8 +534,35 @@ export function Sidebar({
         ? dropTarget.position
         : null;
 
+    // Group-level select-all, shown in batch mode next to the group name (docs §3.11).
+    // It is computed from the group's *visible* tasks so a filter cannot select hidden rows.
+    const groupSelect = groupSelectState(visible, batchSelected, isSessionRunning);
+
     const head = (
       <div className="project-head">
+        {batchMode && groupSelect.selectable ? (
+          <label className="group-batch-check" title="全选本组可批量操作的任务">
+            <span
+              className={`batch-checkbox ${groupSelect.allSelected ? 'is-checked' : ''} ${
+                groupSelect.indeterminate ? 'is-indeterminate' : ''
+              }`}
+            >
+              {groupSelect.allSelected ? <Check size={11} strokeWidth={3} /> : null}
+              {groupSelect.indeterminate ? <span className="batch-dash" /> : null}
+            </span>
+            <input
+              type="checkbox"
+              className="batch-checkbox-input"
+              checked={groupSelect.allSelected}
+              disabled={batchOperating}
+              onChange={() => {
+                if (!batch || batchOperating) return;
+                setBatch({ ...batch, selected: toggleGroupSelectAll(visible, batch.selected, isSessionRunning) });
+              }}
+              aria-label={`全选分组 ${project.name} 的任务`}
+            />
+          </label>
+        ) : null}
         <button
           type="button"
           className="project-main"
@@ -892,6 +1114,27 @@ export function Sidebar({
             <TaskFilterMenu filter={filter} onChange={onFilterChange} onClose={() => setFilterOpen(false)} />
           ) : null}
         </div>
+        <button
+          type="button"
+          className={`sidebar-filter-btn sidebar-batch-btn ${batchMode ? 'is-active' : ''}`}
+          onClick={() => (batchMode ? exitBatch() : enterBatch())}
+          title={batchMode ? '退出批量操作' : '批量操作'}
+          aria-label={batchMode ? '退出批量操作' : '批量操作'}
+          aria-pressed={batchMode}
+          data-track-id="task_batch_enter"
+        >
+          <ListChecks size={15} strokeWidth={2.2} />
+        </button>
+        <button
+          type="button"
+          className="sidebar-filter-btn sidebar-archived-btn"
+          onClick={onOpenArchived}
+          title={archivedCount > 0 ? `已归档的任务（${archivedCount}）` : '已归档的任务'}
+          aria-label="已归档的任务"
+        >
+          <Archive size={15} strokeWidth={2.2} />
+          {archivedCount > 0 ? <span className="sidebar-archived-count">{archivedCount}</span> : null}
+        </button>
       </div>
 
       <div className="sidebar-scroll">
@@ -904,14 +1147,39 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-footer">
-        <button type="button" className="kernel-status-btn" onClick={onOpenKernelManager}>
-          <span className={`kernel-pulse ${availableCount > 0 ? 'on' : ''}`} />
-          <span className="kernel-status-text">
-            <strong>{availableCount} 个内核就绪</strong>
-            <small>共 {state.harnesses.length} 个 · 点击管理执行内核</small>
-          </span>
-          <Settings2 size={16} />
-        </button>
+        {batchMode ? (
+          <BatchBar
+            sessions={visibleSessions}
+            selected={batchSelected}
+            allSelected={batchAllState.allSelected}
+            indeterminate={batchAllState.indeterminate}
+            isRunning={isSessionRunning}
+            operatingAction={batch?.action ?? null}
+            progress={batchProgress}
+            onToggleSelectAll={() => {
+              if (!batch || batchOperating) return;
+              setBatch({ ...batch, selected: toggleSelectAll(visibleSessions, batch.selected, isSessionRunning) });
+            }}
+            onExit={exitBatch}
+            onArchive={() => void runBatch('archive')}
+            onDelete={() => void runBatch('delete')}
+            onClearSelection={() => {
+              if (!batch || batchOperating) return;
+              setBatch({ ...batch, selected: new Set() });
+            }}
+            onCancel={() => batchAbortRef.current?.abort()}
+            archiveDisabledReason="选中的任务正在运行，或已不在当前列表中"
+          />
+        ) : (
+          <button type="button" className="kernel-status-btn" onClick={onOpenKernelManager}>
+            <span className={`kernel-pulse ${availableCount > 0 ? 'on' : ''}`} />
+            <span className="kernel-status-text">
+              <strong>{availableCount} 个内核就绪</strong>
+              <small>共 {state.harnesses.length} 个 · 点击管理执行内核</small>
+            </span>
+            <Settings2 size={16} />
+          </button>
+        )}
       </div>
     </aside>
   );
