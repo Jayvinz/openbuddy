@@ -95,21 +95,6 @@ export function Topbar({
       </div>
 
       <div className="topbar-actions">
-        <div className="panel-toggle-wrap">
-          <button
-            type="button"
-            className={`icon-btn panel-toggle ${panelOpen ? 'active' : ''}`}
-            onClick={onTogglePanel}
-            aria-label={panelOpen ? '收起右侧面板' : '打开右侧面板'}
-            aria-pressed={panelOpen}
-          >
-            <PanelRight size={19} strokeWidth={1.7} />
-          </button>
-          <span className="panel-tip" role="tooltip">
-            {panelOpen ? '收起右侧面板' : '打开右侧面板'} <kbd>Ctrl+Shift+B</kbd>
-          </span>
-        </div>
-
         <div className="popover-anchor" ref={anchorRef}>
           <button
             type="button"
@@ -170,6 +155,21 @@ export function Topbar({
               </div>
             </div>
           ) : null}
+        </div>
+
+        <div className="panel-toggle-wrap">
+          <button
+            type="button"
+            className={`icon-btn panel-toggle ${panelOpen ? 'active' : ''}`}
+            onClick={onTogglePanel}
+            aria-label={panelOpen ? '收起右侧面板' : '打开右侧面板'}
+            aria-pressed={panelOpen}
+          >
+            <PanelRight size={19} strokeWidth={1.7} />
+          </button>
+          <span className="panel-tip" role="tooltip">
+            {panelOpen ? '收起右侧面板' : '打开右侧面板'} <kbd>Ctrl+Shift+B</kbd>
+          </span>
         </div>
       </div>
     </header>
