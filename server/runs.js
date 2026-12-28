@@ -332,6 +332,16 @@ export class RunManager {
             : 'completed';
       this.store.setSessionStatus(sessionId, settled);
 
+      /**
+       * A finished turn makes the task unread (docs §3.12.7). This is the only place `unread`
+       * becomes true, which matches WorkBuddy: the server flips the flag when a turn completes and
+       * the client never sets it on its own.
+       *
+       * A stopped run also counts. It is not an error to triage, but the user still has to look at
+       * the transcript to see what happened, so the attention flag is warranted.
+       */
+      this.store.setSessionUnread(sessionId, true);
+
       session.updatedAt = nowIso();
       this.store.touchProjectActivity(session.projectId, session.updatedAt);
 

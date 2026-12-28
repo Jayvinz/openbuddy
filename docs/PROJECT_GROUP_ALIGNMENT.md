@@ -636,12 +636,76 @@ OpenBuddy 也没有任何审批流（`web/src` 与 `server` 全局搜 `待确认
 
 验证方式：新建分组 + 新建任务（状态确认为 `pending`），折叠后**不出现**「待确认」旗标。
 
-#### 3.12.7 未复刻
+#### 3.12.7 未读与「已看过失败」
 
-`unread` 旗标的数据源（OpenBuddy 没有未读概念，`FlagTask.unread` 字段保留以便规则完整）、
-`failedSeenIds` 的持久化（已读取并暴露为参数，暂未接入 UI）、
-`buildSubfolderFlagKey` 的子文件夹聚合（OpenBuddy 分组不分层级）、
-`EnableUnifiedBadge` 徽标系统本身。
+两条独立的注意力信号，数据源不同，必须分开看。
+
+**① `unread`（未读）—— 会话自身的字段，由服务端写入**
+
+WorkBuddy 的 `unread` 是会话数据上的一个布尔值，由服务端在一轮结束后置位，
+客户端读取并渲染，不会自己写。判定优先级见 §3.12.1：`unread` 排在 `failed` 之后、`working` 之前。
+
+OpenBuddy 的对齐：
+
+| 项 | 实现 |
+|---|---|
+| 字段 | `session.unread`（`store.js` 创建时为 `false` —— 刚建的任务不算「对你是新的」） |
+| 置位时机 | **仅** 在一轮跑完时（`runs.js` 结算处）。完成、失败、被停止都置位：被停止的一轮仍需用户去看发生了什么 |
+| 清除时机 | 点开该任务时（行点击回调），`PATCH /api/sessions/:id { unread: false }` |
+| 与 `updatedAt` | **不改**。标记已读不是活动，改时间戳会让侧栏因一次点击而重排 |
+| 行内呈现 | 标题右侧 6px 圆点（`--accent`），与左侧状态色点**分离**——「已完成」和「还没看」是两件事，合成一个点必然丢掉其中一个 |
+
+**② `failedSeenIds`（已看过的失败）—— 整集合，按用户维度**
+
+WorkBuddy 把它存在 `localStorage` 的 `conversationList:failedSeenIds:user:<uid>`，
+上限 500，裁剪时保留**最新的**（`normalizeIds` 取尾部）；写入走
+`saveFailedSeenIds({ keep, dropped })` —— 整集合替换，不是逐条打标。
+
+置位规则（`useFailedSeenIds` 的 effect，逐字还原）：
+
+```js
+// a = 当前窗口正在看的会话 id 集合（只在窗口聚焦时非空）
+for (const id of 已看集合) if (!所有会话.has(id) || !失败中.has(id)) { 删除(id) }   // 清理：任务被删或已不再失败
+for (const id of viewingIds) if (失败中.has(id) && !已看集合.has(id)) { 添加(id) } // 置位：正在看一个失败的任务
+```
+
+三点值得单独指出：
+
+1. **清理不是可选的**。任务被删、或从失败变成完成，对应 id 必须摘掉；否则 id 复用时会误抑制旗标。
+2. 置位要求 **`viewingIds` 非空**，而 `viewingIds` 只在窗口聚焦时才非空（`effectiveViewingIds`）。
+   后台窗口不算「看过」——这是对的：切到别的应用不能替你确认失败。
+3. 上限与裁剪方向：500，留最新的。否则这个集合只增不减。
+
+OpenBuddy 的对齐：
+
+| 项 | WorkBuddy | OpenBuddy |
+|---|---|---|
+| 存储 | `localStorage`（设备维度） | **服务端** `settings.sidebar.failedSeenIds`（见下方偏离说明） |
+| 上限 | 500，留最新 | 同左（`MAX_FAILED_SEEN_IDS`，服务端强制） |
+| 写入 | 整集合替换 | `PUT /api/sidebar/failed-seen { ids }`，整集合同样是幂等的 |
+| 置位 | 窗口聚焦且正看着失败任务 | 点击打开一个 `status === 'failed'` 的任务 |
+| 清理 | 任务删除 / 不再失败时摘除 | 同左（写入时由客户端过滤，服务端再校验一遍） |
+| 效果 | 抑制该任务的 `failed` 旗标 | 同左 |
+
+**有意偏离：存在服务端而非 `localStorage`。**
+
+WorkBuddy 放设备侧是为了让徽标（Dock / 任务栏）能离线算。OpenBuddy 没有徽标系统，
+而「失败我看过了」在多窗口下若不共享，会出现**一个窗口显示失败、另一个不显示**的分歧——
+这正是本项目一直在避免的那类不一致。代价是这条状态跟着账号走、不跟设备走；对这个功能来说，
+跟着人反而是更符合直觉的语义。
+
+**③ 一个真实缺陷（已修）**
+
+接入 `unread` 时发现 `web/src/events.ts` 的 `mergeMeta` 是**逐字段白名单**：
+`unread` 不在名单里，于是服务端每次 `session:updated` 都把它丢掉，行上的圆点永远不消失。
+症状隐蔽——接口数据是对的、面板也对，只有行不对。
+
+已补字段，并新增 `tests/events.merge.test.js`：把**每个**字段都改一遍，断言全部能通过 merge。
+以后再加会话字段而忘了写进 `mergeMeta`，会在这里失败，而不是等到浏览器里才发现。
+
+**仍未复刻**：`buildSubfolderFlagKey` 的子文件夹聚合（OpenBuddy 分组不分层级）、
+`EnableUnifiedBadge` 徽标系统本身、「后台自动化按 `automationId` 去重只算最新一条」
+（OpenBuddy 没有后台自动化）。
 
 ---
 
@@ -1355,6 +1419,9 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
    ① `pending` 在 OpenBuddy 表示「创建后未运行」，映射为无旗标（否则每个新任务的分组都误报「待确认」）；
    ② 首版把 `resolveSectionStatusDisplay` 的第二个参数当成 `expanded`，行为正好相反（折叠不显示、
    展开才显示），浏览器验证时暴露后按真实签名重写。
+   → **补上了此前自认未接入的两项**（§3.12.7）：`unread` 在跑完时置位、点开时清除、行内独立圆点；
+   `failedSeenIds` 存服务端（有意偏离 WorkBuddy 的 `localStorage`）、上限 500 留最新、打开失败任务即记账。
+   顺带修掉 `mergeMeta` 白名单漏掉 `unread` 的真实缺陷，并加逐字段往返测试兜住同类问题。
 5. ✅ 悬停卡（更新于 X / 所属分组 / 工作目录）。见 §3.13。
    判定抽到 `web/src/task-hover-card.ts`，10 个单测覆盖「分组与工作目录共用一行」「分组优先」
    「`taskHoverCard.workspace` 是死键」「绝对时间而非相对时间」等易错点。
@@ -1547,8 +1614,23 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
 - [x] `Enter` / `Space` 等价于点击旗标。
 - [x] 新建任务（`status: 'pending'`）的分组**不显示**「待确认」（语义差异，见 §3.12.6）。
 - [x] 旗标统计基于分组**全部**任务，不受筛选影响（筛选隐藏了失败行也仍显示失败旗标）。
-- [ ] 「未读」旗标（OpenBuddy 无未读概念，见 §3.12.7）。
-- [ ] `failedSeenIds` 的持久化与「已读即不再提示」（参数已就绪，UI 未接入）。
+
+### 未读与「已看过失败」（§3.12.7）
+- [x] 新建任务 `unread: false` —— 刚建的任务不算「对你是新的」。
+- [x] 一轮结束（完成 / 失败 / 被停止）后 `unread` 置为 `true`，且这是**唯一**的置位点。
+- [x] 点击打开任务后 `unread` 变为 `false`，行上的未读圆点消失。
+- [x] 未读圆点与左侧状态色点**分离**，二者可同时存在（已完成 + 未读）。
+- [x] 标记已读**不修改** `updatedAt`，不会因一次点击而让侧栏重排（接口级断言）。
+- [x] 打开一个 `status === 'failed'` 的任务会记入 `failedSeenIds`。
+- [x] 一条失败被看过、但同组还有另一条未看过时，分组头**仍显示**失败旗标。
+- [x] 同组所有失败都被看过之后，折叠态的分组头不再显示失败旗标。
+- [x] `failedSeenIds` 在刷新后保持（存在 state 文件里，不是组件状态）。
+- [x] 上限 500，裁剪时保留**最新**的 id（接口级断言：520 条 → 保留后 500 条）。
+- [x] `PUT /api/sidebar/failed-seen` 为整集合替换，重复提交幂等；`ids` 非数组返回 400 且不清空已有集合。
+- [x] 重复 id、空串、非字符串在写入时被丢弃。
+- [x] `mergeMeta` 白名单漏字段这类缺陷由 `tests/events.merge.test.js` 兜住（逐字段往返）。
+- [ ] 「后台自动化按 `automationId` 只算最新一条」——OpenBuddy 无后台自动化。
+- [ ] `EnableUnifiedBadge` 徽标系统本身（仍走默认路径，见 §3.12.3）。
 
 ### 分区顺序拖拽
 - [x] `置顶` **没有**拖动手柄；`最近` / `分组` 各有一个（hover / 聚焦 / 拖动中才显形）。

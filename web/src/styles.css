@@ -7108,3 +7108,24 @@ body.rp-resizing {
 .section-drop-line.is-after {
   bottom: -1px;
 }
+
+/* ==========================================================================
+   Unread state (docs §3.12.7)
+
+   A separate dot from the status colour: "finished" and "not read yet" are two
+   different facts, and folding them into one dot loses whichever came second.
+   ========================================================================== */
+
+.session-unread-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* Unread rows get slightly stronger text so the dot reads as a state, not an ornament. */
+.session-row:has(.session-unread-dot) .session-title {
+  font-weight: 600;
+}

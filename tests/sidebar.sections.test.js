@@ -208,6 +208,7 @@ test('API: removing a group keeps its tasks and they remain runnable', async () 
       groupSortMode: 'updatedAt',
       hideOtherSectionsInRecent: true,
       sectionOrder: ['pinned', 'recent', 'groups'],
+      failedSeenIds: [],
     });
 
     const created = await api(base, 'POST', '/api/projects', { path: 'repo', name: '待删组' });

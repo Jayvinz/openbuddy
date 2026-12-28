@@ -102,6 +102,7 @@ test('schema helpers: name width, truncation, validation, folders, sidebar', () 
     groupSortMode: 'updatedAt',
     hideOtherSectionsInRecent: true,
     sectionOrder: ['pinned', 'recent', 'groups'],
+    failedSeenIds: [],
   });
   const custom = normalizeSidebar({ groupSortMode: 'manual', sectionOrder: ['pinned', 'pinned', 'bogus'] });
   assert.equal(custom.groupSortMode, 'manual');
@@ -185,6 +186,7 @@ test('migration v1 -> v2: lossless, order-preserving, backed up, idempotent', ()
       groupSortMode: 'updatedAt',
       hideOtherSectionsInRecent: true,
       sectionOrder: ['pinned', 'recent', 'groups'],
+      failedSeenIds: [],
     });
 
     // ---- idempotent: reloading does not migrate again or create another backup ----

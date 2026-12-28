@@ -135,6 +135,8 @@ export const api = {
       pinned?: boolean;
       /** Archive / restore (docs §3.11). */
       archived?: boolean;
+      /** Read state (docs §3.12.7). */
+      unread?: boolean;
     },
   ) =>
     request<{ session: SessionMeta; harnessChanged: boolean; contextMigrated: boolean }>(
@@ -164,6 +166,18 @@ export const api = {
       '/api/sessions/batch',
       { method: 'POST', body: JSON.stringify({ action, ids }) },
     ),
+
+  /**
+   * Replace the "failure already looked at" set (docs §3.12.7).
+   *
+   * PUT, not PATCH: the server stores one set and replaces it wholesale, mirroring WorkBuddy's
+   * `saveFailedSeenIds({ keep, dropped })`. Idempotent, so a retried request is harmless.
+   */
+  setFailedSeen: (ids: string[]) =>
+    request<{ ids: string[] }>('/api/sidebar/failed-seen', {
+      method: 'PUT',
+      body: JSON.stringify({ ids }),
+    }),
 
   sendMessage: (sessionId: string, content: string) =>
     request<{ runId: string; sessionId: string; messageId: string }>(

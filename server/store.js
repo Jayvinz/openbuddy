@@ -3,6 +3,7 @@ import path from 'node:path';
 import { HttpError, newId, nowIso } from './util.js';
 import {
   EMPTY_STATE,
+  MAX_FAILED_SEEN_IDS,
   MAX_FOLDERS,
   SCHEMA_VERSION,
   folderKey,
@@ -508,6 +509,8 @@ export class Store {
       pinned: false,
       pinOrder: null,
       archivedAt: null,
+      // No unread flag yet: a task the user just created is not "new to them".
+      unread: false,
       createdAt: now,
       updatedAt: now,
       messages: [],
@@ -537,6 +540,7 @@ export class Store {
       pinned: Boolean(session.pinned),
       pinOrder: session.pinOrder ?? null,
       archivedAt: session.archivedAt ?? null,
+      unread: Boolean(session.unread),
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
       messageCount: session.messages.length,
@@ -634,6 +638,51 @@ export class Store {
     if (normalizeSessionStatus(session.status) === next) return next;
     session.status = next;
     return next;
+  }
+
+  /**
+   * Unread flag (docs §3.12.7).
+   *
+   * Deliberately does **not** touch `updatedAt`: marking a task read is not activity, and bumping
+   * the timestamp would reorder the sidebar on a mere click. `setSessionArchived` follows the same
+   * rule for the same reason.
+   */
+  setSessionUnread(id, unread) {
+    const session = this.getSession(id);
+    if (!session) throw new HttpError(404, '会话不存在');
+    session.unread = Boolean(unread);
+    this.persist();
+    return session;
+  }
+
+  // ---------- Failed-seen ids (docs §3.12.7) ----------
+
+  failedSeenIds() {
+    const list = this.state.settings?.sidebar?.failedSeenIds;
+    return Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id) : [];
+  }
+
+  /**
+   * Replace the whole set.
+   *
+   * WorkBuddy caps it at 500 and keeps the **newest** entries (`normalizeIds` slices from the end),
+   * so an unbounded history cannot grow forever while the most recent acknowledgements survive.
+   * Duplicates and non-strings are dropped here for the same reason: a corrupted value must not be
+   * able to make the sidebar's failed flags permanent.
+   */
+  setFailedSeenIds(ids) {
+    const seen = new Set();
+    const list = [];
+    for (const raw of ids) {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      list.push(id);
+    }
+    const capped = list.length > MAX_FAILED_SEEN_IDS ? list.slice(list.length - MAX_FAILED_SEEN_IDS) : list;
+    this.state.settings.sidebar.failedSeenIds = capped;
+    this.persist();
+    return capped;
   }
 }
 

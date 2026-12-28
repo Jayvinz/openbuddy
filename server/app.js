@@ -453,7 +453,6 @@ export async function createOpenBuddyServer({
     asyncRoute(async (req, res) => {
       const session = store.getSession(req.params.id);
       if (!session) throw new HttpError(404, '会话不存在');
-      if (runs.isRunning(session.id)) throw new HttpError(409, '会话正在运行，请先停止后再切换内核或修改设置');
       const body = req.body || {};
       const patch = {};
       let harnessChanged = false;
@@ -493,6 +492,29 @@ export async function createOpenBuddyServer({
         });
         return;
       }
+
+      /**
+       * Unread flag (docs §3.12.7). Not gated on `isRunning`: a task can be finished and still be
+       * marked read, and marking read while a *new* turn runs would be immediately re-set by the
+       * settle path anyway, so blocking it would only produce a spurious 409.
+       */
+      if (body.unread !== undefined) {
+        const updated = store.setSessionUnread(session.id, Boolean(body.unread));
+        publish('session:updated', {
+          session: store.sessionMeta(updated),
+          harnessChanged: false,
+          contextMigrated: false,
+        });
+        res.json({ session: store.sessionMeta(updated), harnessChanged: false, contextMigrated: false });
+        return;
+      }
+
+      /**
+       * Everything below changes how the *next* run starts (harness, model, context), so a live
+       * run must not be re-pointed underneath itself. Archive and unread returned above on purpose:
+       * neither touches the running turn, and both are things a user does *while* reading a task.
+       */
+      if (runs.isRunning(session.id)) throw new HttpError(409, '会话正在运行，请先停止后再切换内核或修改设置');
       const updated = store.updateSession(session.id, patch);
       publish('session:updated', {
         session: store.sessionMeta(updated),
@@ -728,6 +750,24 @@ export async function createOpenBuddyServer({
       const harnesses = await probeAll({ force: true });
       publish('harnesses:updated', { harnesses });
       res.json({ harnesses });
+    }),
+  );
+
+  /**
+   * "Failures I have already looked at" (docs §3.12.7).
+   *
+   * A whole-set PUT rather than per-id PATCH: WorkBuddy keeps this as one set in
+   * `localStorage` (`conversationList:failedSeenIds`) and replaces it wholesale via
+   * `saveFailedSeenIds({ keep, dropped })`. Replacing avoids a write per acknowledgement and makes
+   * the result idempotent — replaying the same body is a no-op.
+   */
+  app.put(
+    '/api/sidebar/failed-seen',
+    asyncRoute(async (req, res) => {
+      const ids = req.body?.ids;
+      if (!Array.isArray(ids)) throw new HttpError(400, 'ids 必须是数组');
+      store.setFailedSeenIds(ids);
+      res.json({ ids: store.failedSeenIds() });
     }),
   );
 

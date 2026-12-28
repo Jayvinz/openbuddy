@@ -55,6 +55,11 @@ export interface SidebarSettings {
   groupSortMode: GroupSortMode;
   hideOtherSectionsInRecent: boolean;
   sectionOrder: SectionKey[];
+  /**
+   * Failure ids the user has already opened (docs §3.12.7). Suppresses the failed flag for those
+   * tasks; capped at 500 server-side. Same concept as WorkBuddy's `failedSeenIds`.
+   */
+  failedSeenIds: string[];
 }
 
 export interface Project {
@@ -104,6 +109,8 @@ export interface Session {
   pinned?: boolean;
   pinOrder?: number | null;
   archivedAt?: string | null;
+  /** Set when a turn settles; cleared when the task is opened (docs §3.12.7). */
+  unread?: boolean;
   createdAt: string;
   updatedAt: string;
   messages: Message[];
@@ -123,6 +130,7 @@ export interface SessionMeta {
   pinned?: boolean;
   pinOrder?: number | null;
   archivedAt?: string | null;
+  unread?: boolean;
   createdAt: string;
   updatedAt: string;
   messageCount?: number;

@@ -16,6 +16,7 @@ import {
 import { EMPTY_FILTER, type TaskFilterState } from './sidebar-filter';
 import { runBatchOperation, summarizeBatch, type BatchAction } from './sidebar-batch';
 import { isSameSectionOrder } from './sidebar-sections-order';
+import { MAX_FAILED_SEEN_IDS } from './sidebar-flags';
 import { isMaxSessionsError } from './max-sessions';
 import { batchConfirmCopy } from './components/BatchBar';
 import { ArchivedTasksModal } from './components/ArchivedTasksModal';
@@ -663,6 +664,47 @@ export default function App() {
     }
   };
 
+  /**
+   * Mark a task read (docs §3.12.7).
+   *
+   * Optimistic and fire-and-forget: a failing PATCH must not block opening the task, and the local
+   * flag is only a visual nicety that the next `/api/state` would correct anyway. The server is
+   * the source of truth so every window agrees.
+   */
+  const handleMarkSessionRead = (session: Session) => {
+    if (!session.unread) return;
+    setState((prev) =>
+      prev
+        ? applyEvent(prev, { type: 'session:updated', session: { ...session, unread: false }, harnessChanged: false, contextMigrated: false })
+        : prev,
+    );
+    void api.updateSession(session.id, { unread: false }).catch(() => {});
+  };
+
+  /**
+   * Acknowledge a failure (docs §3.12.7).
+   *
+   * Adds the id to `failedSeenIds`, which suppresses the failed flag for that task. Matching
+   * WorkBuddy, this is a *whole-set* write rather than a per-id flag on the session: "seen" is a
+   * per-user reading state, not a property of the task.
+   *
+   * Not awaited by the click path — the flag disappearing is the feedback.
+   */
+  const handleSeeFailure = (session: Session) => {
+    const seen = state?.settings.sidebar.failedSeenIds ?? [];
+    if (seen.includes(session.id)) return;
+    const next = [...seen, session.id].slice(-MAX_FAILED_SEEN_IDS);
+    setState((prev) =>
+      prev
+        ? applyEvent(prev, {
+            type: 'settings:updated',
+            settings: { ...prev.settings, sidebar: { ...prev.settings.sidebar, failedSeenIds: next } },
+          })
+        : prev,
+    );
+    void api.setFailedSeen(next).catch(() => {});
+  };
+
   // ---------- drag & drop (docs §3.3–3.6) ----------
   /**
    * Single entry point for every drag gesture. The *decision* lives in
@@ -1223,6 +1265,8 @@ export default function App() {
         onSetGroupSortMode={(mode) => void handleSetGroupSortMode(mode)}
         onSetHideOtherInRecent={(hidden) => void handleSetHideOtherInRecent(hidden)}
         onSetSectionOrder={(order) => void handleSetSectionOrder(order)}
+        onMarkSessionRead={handleMarkSessionRead}
+        onSeeFailure={handleSeeFailure}
         onDrop={(payload, target, ctx) => void handleSidebarDrop(payload, target, ctx)}
       />
       {sidebarOpen ? <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} aria-hidden="true" /> : null}

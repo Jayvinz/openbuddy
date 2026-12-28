@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   FLAG_PRIORITY,
   FLAG_TOOLTIPS,
+  MAX_FAILED_SEEN_IDS,
   PENDING_FLAG_LABEL,
   adaptFlagStatus,
   computeSectionFlag,
@@ -201,4 +202,54 @@ test('tooltips are the verbatim WorkBuddy copy', () => {
   assert.equal(FLAG_TOOLTIPS.working, '有任务进行中，点击打开');
   // The pill text comes from a different namespace: `taskStatus.pending.tag`.
   assert.equal(PENDING_FLAG_LABEL, '待确认');
+});
+
+// ---------------------------------------------------------------------------
+// failedSeenIds + unread (docs §3.12.7)
+// ---------------------------------------------------------------------------
+
+test('a seen failure stops raising the failed flag', () => {
+  const tasks = [task('a', 'failed'), task('b', 'failed')];
+  assert.equal(computeSectionFlag(tasks)?.flag, 'failed');
+  // Acknowledging only "a" leaves the group failing because "b" is still unseen.
+  assert.equal(computeSectionFlag(tasks, new Set(['a']))?.flag, 'failed');
+  assert.deepEqual(computeSectionFlag(tasks, new Set(['a']))?.orderedIds, ['b']);
+  // Acknowledging both clears it entirely.
+  assert.equal(computeSectionFlag(tasks, new Set(['a', 'b'])), null);
+});
+
+test('a seen failure falls through to its own unread state', () => {
+  // WorkBuddy: `failed-unviewed` needs the failure to be unseen; once seen, the same row is just
+  // an unread terminal task, so the group should show the unread flag rather than going blank.
+  const seen = new Set(['a']);
+  const aggregate = computeSectionFlag([task('a', 'failed', true)], seen);
+  assert.equal(aggregate?.flag, 'unread');
+  assert.deepEqual(aggregate?.orderedIds, ['a']);
+});
+
+test('a seen failure with nothing else to say raises nothing', () => {
+  assert.equal(computeSectionFlag([task('a', 'failed', false)], new Set(['a'])), null);
+});
+
+test('seen ids are per task id, not per status', () => {
+  // Marking "a" seen must not suppress "b" just because both failed.
+  const aggregate = computeSectionFlag([task('a', 'failed'), task('b', 'failed')], new Set(['a']));
+  assert.deepEqual(aggregate?.orderedIds, ['b']);
+});
+
+test('unread outranks working but loses to a live failure', () => {
+  const aggregate = computeSectionFlag([task('a', 'completed', true), task('b', 'working')]);
+  assert.equal(aggregate?.flag, 'unread');
+  assert.equal(aggregate?.hasWorking, true);
+  assert.deepEqual(aggregate?.workingIds, ['b']);
+});
+
+test('a group with only unread tasks collapses to the unread flag', () => {
+  const aggregate = computeSectionFlag([task('a', 'completed', true), task('b', 'completed')]);
+  assert.equal(aggregate?.flag, 'unread');
+  assert.deepEqual(aggregate?.orderedIds, ['a']);
+});
+
+test('the failed-seen cap matches the server side', () => {
+  assert.equal(MAX_FAILED_SEEN_IDS, 500);
 });

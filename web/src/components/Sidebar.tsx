@@ -90,6 +90,10 @@ interface SidebarProps {
   onSetHideOtherInRecent: (hidden: boolean) => void;
   /** Persists the section permutation after a header drag (docs §3.14). */
   onSetSectionOrder: (order: SectionKey[]) => void;
+  /** Clears a task's unread flag when it is opened (docs §3.12.7). */
+  onMarkSessionRead: (session: Session) => void;
+  /** Records that a failed task's transcript has been looked at, so its flag stops nagging. */
+  onSeeFailure: (session: Session) => void;
   onDrop: (payload: DragPayload, target: DropTarget, ctx: DropContext) => void;
   /** Archived tasks; shown behind the 已归档 entry so batch archive stays reversible. */
   archivedCount: number;
@@ -127,6 +131,8 @@ export function Sidebar({
   onSetGroupSortMode,
   onSetHideOtherInRecent,
   onSetSectionOrder,
+  onMarkSessionRead,
+  onSeeFailure,
   onDrop,
   archivedCount,
   onOpenArchived,
@@ -150,6 +156,11 @@ export function Sidebar({
   const dragRef = useRef<DragPayload | null>(null);
 
   const sidebar = state.settings.sidebar;
+  /**
+   * Failure ids the user has already looked at (docs §3.12.7). A `Set` because every group
+   * aggregate does a membership test per failed task; rebuilding it per group would be quadratic.
+   */
+  const failedSeenSet = useMemo(() => new Set(sidebar.failedSeenIds ?? []), [sidebar.failedSeenIds]);
 
   // One listener set closes every popover; anchoring by class keeps this simple.
   useEffect(() => {
@@ -536,13 +547,32 @@ export function Sidebar({
         onPointerEnter={(event) => scheduleHoverCard(session, event.currentTarget)}
         onPointerLeave={hideHoverCard}
       >
-        <button type="button" className="session-main" onClick={() => onSelectSession(session.id)} title={session.title}>
+        <button
+          type="button"
+          className="session-main"
+          onClick={() => {
+            /**
+             * Opening a task clears its unread flag (docs §3.12.7) — that is what "read" means
+             * here, and it is also when a failure counts as acknowledged.
+             *
+             * Both are fired from the click rather than a visibility observer: the row is only
+             * marked read when the user actually opens it, not because it scrolled past.
+             */
+            if (session.unread) onMarkSessionRead(session);
+            if (session.status === 'failed') onSeeFailure(session);
+            onSelectSession(session.id);
+          }}
+          title={session.title}
+        >
           {running ? (
             <Loader2 size={13} className="session-spinner" />
           ) : (
             <span className="session-status-dot" style={{ background: harness?.accent || '#8a928d' }} />
           )}
           <span className="session-title">{session.title}</span>
+          {/* The unread dot is separate from the status colour: a task can be finished and
+              still unread, so overloading the left dot would lose one of the two facts. */}
+          {session.unread ? <span className="session-unread-dot" aria-label="未读" title="未读" /> : null}
           {/* Worktree tasks run in their own checkout; the badge keeps that visible at a glance. */}
           {session.worktree?.taskBranch ? (
             <span className="session-worktree" title={`独立工作区：${session.worktree.worktreePath}`}>
@@ -657,10 +687,13 @@ export function Sidebar({
      * the filtered/previewed slice: the badge answers "does this group need me?", and a filter
      * that hides the failing row must not also hide the fact that it exists.
      *
+     * `failedSeenIds` suppresses the failed flag for failures the user already opened (§3.12.7) —
+     * without it a failure would nag forever. It comes from the server so every window agrees.
+     *
      * `hasDot` is always false — this header has no dot badge of its own (WorkBuddy's comes from
      * the unified badge system, which OpenBuddy does not have).
      */
-    const groupAggregate = computeSectionFlag(allTasks);
+    const groupAggregate = computeSectionFlag(allTasks, failedSeenSet);
     const groupFlag = resolveSectionFlagDisplay(groupAggregate, isCollapsed, false);
 
     const head = (

@@ -51,6 +51,15 @@ export const MAX_SESSIONS = (() => {
 })();
 
 /**
+ * Cap on remembered "failure already looked at" ids (docs §3.12.7).
+ *
+ * WorkBuddy's `ME = 500` in `useFailedSeenIds`, and `normalizeIds` keeps the **tail** when
+ * trimming, i.e. the most recent acknowledgements. The cap matters because the set is never
+ * emptied on its own — without it the sidebar state would grow with every failure ever seen.
+ */
+export const MAX_FAILED_SEEN_IDS = 500;
+
+/**
  * Session lifecycle status (docs §3.10). This is the data source for the status filter, so the
  * values must stay aligned with the filter's buckets in `web/src/sidebar-filter.ts`.
  *
@@ -92,6 +101,8 @@ export const DEFAULT_SIDEBAR = () => ({
   groupSortMode: 'updatedAt',
   hideOtherSectionsInRecent: true,
   sectionOrder: [...SECTION_KEYS],
+  /** Failure ids the user has already looked at; suppresses the failed flag (§3.12.7). */
+  failedSeenIds: [],
 });
 
 export const EMPTY_STATE = () => ({
@@ -285,6 +296,13 @@ export function normalizeSidebar(raw) {
         ? input.hideOtherSectionsInRecent
         : defaults.hideOtherSectionsInRecent,
     sectionOrder: pinnedFirst,
+    /**
+     * Kept as-is apart from shape checks. Capping happens in `store.setFailedSeenIds`, on write:
+     * trimming on every read would silently drop entries from a set the user never edited.
+     */
+    failedSeenIds: Array.isArray(input.failedSeenIds)
+      ? input.failedSeenIds.filter((id) => typeof id === 'string' && id)
+      : [],
   };
 }
 

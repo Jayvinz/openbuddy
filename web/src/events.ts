@@ -40,6 +40,12 @@ function mergeMeta(session: Session, meta?: SessionMeta | null): Session {
     pinned: meta.pinned === undefined ? session.pinned : meta.pinned,
     pinOrder: meta.pinOrder === undefined ? session.pinOrder : meta.pinOrder,
     archivedAt: meta.archivedAt === undefined ? session.archivedAt : meta.archivedAt,
+    /**
+     * `unread` must be in this list or it is silently dropped on *every* metadata update — the
+     * field exists on the session, the server sends it, and the merge throws it away. That failure
+     * mode is invisible until something reads the flag back.
+     */
+    unread: meta.unread === undefined ? session.unread : meta.unread,
     createdAt: meta.createdAt ?? session.createdAt,
     updatedAt: meta.updatedAt ?? session.updatedAt,
   };

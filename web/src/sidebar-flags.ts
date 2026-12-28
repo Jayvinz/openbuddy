@@ -61,6 +61,13 @@ export const FLAG_TOOLTIPS: Record<FlagKind, string> = {
 export const PENDING_FLAG_LABEL = '待确认';
 
 /**
+ * Cap on remembered "failure already looked at" ids, mirroring WorkBuddy's `ME = 500` in
+ * `useFailedSeenIds`. The server enforces the same number; keeping a copy here lets the client
+ * trim optimistically instead of waiting for a round trip to discover the limit.
+ */
+export const MAX_FAILED_SEEN_IDS = 500;
+
+/**
  * The same word, two different meanings — the sharpest semantic gap in this port.
  *
  * WorkBuddy's `pending` is **"the agent is blocked, waiting for your approval"**. That is why it
