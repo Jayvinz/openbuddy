@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Store } from './store.js';
+import { MAX_FOLDERS, primaryFolderPath } from './schema.js';
 import { RunManager } from './runs.js';
 import { HttpError, nowIso } from './util.js';
 import { getAdapter, pickDefaultHarness, probeAll } from './harnesses/index.js';
@@ -117,7 +118,7 @@ export async function createOpenBuddyServer({
         homeDir: os.homedir(),
         platform: process.platform,
       },
-      settings: { defaultHarnessId },
+      settings: { defaultHarnessId, sidebar: store.sidebarSettings },
       harnesses,
       projects: store.listProjects(),
       sessions: store.listSessions(),
@@ -136,7 +137,7 @@ export async function createOpenBuddyServer({
     }),
   );
 
-  // ---------- Projects ----------
+  // ---------- Projects (groups) ----------
   function resolveProjectPath(raw) {
     let input = String(raw ?? '').trim();
     if (!input) throw new HttpError(400, '请填写工作目录');
@@ -146,31 +147,65 @@ export async function createOpenBuddyServer({
     return path.resolve(resolvedWorkspaceRoot, input);
   }
 
+  function canonicalDir(raw, { create = false } = {}) {
+    const resolved = resolveProjectPath(raw);
+    const existed = fs.existsSync(resolved);
+    if (existed) {
+      if (!fs.statSync(resolved).isDirectory()) {
+        throw new HttpError(400, '目标路径不是文件夹，请填写目录路径');
+      }
+    } else if (create) {
+      try {
+        fs.mkdirSync(resolved, { recursive: true });
+      } catch (error) {
+        throw new HttpError(400, `无法创建目录：${error.message}`);
+      }
+    } else {
+      throw new HttpError(400, `文件夹不存在：${resolved}`);
+    }
+    try {
+      return { path: fs.realpathSync.native(resolved), existed };
+    } catch {
+      return { path: resolved, existed };
+    }
+  }
+
+  /** Accept either a v1 `path` or a v2 `folders` array; return canonical folder records. */
+  function resolveFolders(body) {
+    const input = Array.isArray(body.folders)
+      ? body.folders
+      : body.path
+        ? [{ path: body.path, primary: true }]
+        : [];
+
+    if (input.length === 0) throw new HttpError(400, '请至少关联一个文件夹');
+    if (input.length > MAX_FOLDERS) throw new HttpError(400, `已达到 ${MAX_FOLDERS} 个文件夹上限`);
+
+    // Only the first folder may be auto-created (the old single-path behaviour); extra folders
+    // must already exist, so a typo cannot silently create directories on disk.
+    const folders = [];
+    let createdDirectory = false;
+    input.forEach((entry, index) => {
+      const rawPath = typeof entry === 'string' ? entry : entry?.path;
+      const { path: canonical, existed } = canonicalDir(rawPath, { create: index === 0 });
+      if (index === 0 && !existed) createdDirectory = true;
+      folders.push({
+        path: canonical,
+        primary: Boolean(typeof entry === 'object' && entry ? entry.primary : index === 0),
+        displayName: typeof entry === 'object' && entry?.displayName ? String(entry.displayName).slice(0, 120) : null,
+      });
+    });
+    return { folders, createdDirectory };
+  }
+
   app.post(
     '/api/projects',
     asyncRoute(async (req, res) => {
       const body = req.body || {};
-      const resolved = resolveProjectPath(body.path);
-      let existed = fs.existsSync(resolved);
-      if (existed) {
-        const stat = fs.statSync(resolved);
-        if (!stat.isDirectory()) throw new HttpError(400, '目标路径不是文件夹，请填写目录路径');
-      } else {
-        try {
-          fs.mkdirSync(resolved, { recursive: true });
-        } catch (error) {
-          throw new HttpError(400, `无法创建目录：${error.message}`);
-        }
-      }
-      let canonical = resolved;
-      try {
-        canonical = fs.realpathSync.native(resolved);
-      } catch {
-        /* keep resolved */
-      }
-      const project = store.createProject({ name: body.name, projectPath: canonical });
+      const { folders, createdDirectory } = resolveFolders(body);
+      const project = store.createProject({ name: body.name, folders });
       publish('project:created', { project });
-      res.status(201).json({ project, createdDirectory: !existed });
+      res.status(201).json({ project, createdDirectory });
     }),
   );
 
@@ -178,9 +213,27 @@ export async function createOpenBuddyServer({
     '/api/projects/:id',
     asyncRoute(async (req, res) => {
       const body = req.body || {};
-      const project = store.updateProject(req.params.id, { name: body.name });
+      const patch = {};
+      if (body.name !== undefined) patch.name = body.name;
+      if (body.pinned !== undefined) patch.pinned = body.pinned;
+      if (body.folders !== undefined || body.path !== undefined) {
+        patch.folders = resolveFolders(body).folders;
+      }
+      const project = store.updateProject(req.params.id, patch);
       publish('project:updated', { project });
       res.json({ project });
+    }),
+  );
+
+  // Manual ordering (only meaningful when `sidebar.groupSortMode === 'manual'`).
+  app.post(
+    '/api/projects/reorder',
+    asyncRoute(async (req, res) => {
+      const ids = Array.isArray(req.body?.order) ? req.body.order : null;
+      if (!ids) throw new HttpError(400, '缺少排序数组 order');
+      const projects = store.reorderProjects(ids);
+      publish('projects:reordered', { projects: projects.map((p) => ({ id: p.id, sortOrder: p.sortOrder })) });
+      res.json({ projects });
     }),
   );
 
@@ -188,18 +241,26 @@ export async function createOpenBuddyServer({
     '/api/projects/:id',
     asyncRoute(async (req, res) => {
       const project = store.getProject(req.params.id);
-      if (!project) throw new HttpError(404, '项目不存在');
-      const sessionIds = store.state.sessions.filter((s) => s.projectId === project.id).map((s) => s.id);
-      for (const sid of sessionIds) {
-        if (runs.isRunning(sid)) {
-          try {
-            runs.stop(sid);
-          } catch {
-            /* ignore */
+      if (!project) throw new HttpError(404, '分组不存在');
+
+      // Default stays "delete sessions" until the recent section ships; flipping this before the
+      // UI can display ungrouped tasks would make them invisible. See docs §4.6 / §9 阶段一.
+      const deleteSessions = req.body?.deleteSessions === undefined
+        ? req.query.deleteSessions !== 'false'
+        : Boolean(req.body.deleteSessions);
+
+      if (deleteSessions) {
+        for (const session of store.state.sessions.filter((s) => s.projectId === project.id)) {
+          if (runs.isRunning(session.id)) {
+            try {
+              runs.stop(session.id);
+            } catch {
+              /* ignore */
+            }
           }
         }
       }
-      const removed = store.deleteProject(project.id);
+      const removed = store.removeProject(project.id, { deleteSessions });
       publish('project:deleted', removed);
       res.json({ ok: true, ...removed });
     }),
@@ -210,8 +271,16 @@ export async function createOpenBuddyServer({
     '/api/sessions',
     asyncRoute(async (req, res) => {
       const body = req.body || {};
-      const project = store.getProject(body.projectId);
-      if (!project) throw new HttpError(404, '项目不存在');
+      // `projectId: null` is valid: ungrouped tasks live in the "recent" section.
+      const projectId = body.projectId ? String(body.projectId) : null;
+      if (projectId && !store.getProject(projectId)) throw new HttpError(404, '分组不存在');
+      if (!projectId && !body.cwd) throw new HttpError(400, '未指定分组时必须提供工作目录');
+
+      let cwd = null;
+      if (body.cwd) {
+        cwd = canonicalDir(body.cwd, { create: false }).path;
+      }
+
       const harnesses = await probeAll();
       const chosen = body.harnessId || pickDefaultHarness(harnesses, store.state.settings.defaultHarnessId);
       const adapter = getAdapter(chosen);
@@ -221,11 +290,12 @@ export async function createOpenBuddyServer({
       const model = normalizeModel(body.model);
       const handle = adapter.createHandle ? adapter.createHandle() : null;
       const session = store.createSession({
-        projectId: project.id,
+        projectId,
         harnessId: chosen,
         model,
         handle,
         temporary: Boolean(body.temporary),
+        cwd,
       });
       publish('session:created', { session });
       res.status(201).json({ session });
@@ -257,6 +327,9 @@ export async function createOpenBuddyServer({
       }
       if (body.title !== undefined) patch.title = body.title;
       if (body.model !== undefined) patch.model = normalizeModel(body.model);
+      if (body.pinned !== undefined) patch.pinned = body.pinned;
+      // Explicit "move to group": `null` detaches into the recent section.
+      if (body.projectId !== undefined) patch.projectId = body.projectId ? String(body.projectId) : null;
 
       const updated = store.updateSession(session.id, patch);
       publish('session:updated', {
@@ -322,14 +395,26 @@ export async function createOpenBuddyServer({
   app.patch(
     '/api/settings',
     asyncRoute(async (req, res) => {
-      const id = String(req.body?.defaultHarnessId || '');
-      const harnesses = await probeAll();
-      const pub = harnesses.find((h) => h.id === id);
-      if (!pub) throw new HttpError(400, `未知内核：${id}`);
-      if (!pub.available) throw new HttpError(409, `内核 ${pub.name} 当前不可用：${pub.reason || '未通过检测'}`);
-      store.state.settings.defaultHarnessId = id;
-      store.persist();
-      const settings = { defaultHarnessId: id };
+      const body = req.body || {};
+      const patch = {};
+
+      if (body.defaultHarnessId !== undefined) {
+        const id = String(body.defaultHarnessId || '');
+        const harnesses = await probeAll();
+        const pub = harnesses.find((h) => h.id === id);
+        if (!pub) throw new HttpError(400, `未知内核：${id}`);
+        if (!pub.available) throw new HttpError(409, `内核 ${pub.name} 当前不可用：${pub.reason || '未通过检测'}`);
+        store.state.settings.defaultHarnessId = id;
+        patch.defaultHarnessId = id;
+      }
+
+      if (body.sidebar !== undefined && body.sidebar !== null && typeof body.sidebar === 'object') {
+        patch.sidebar = store.updateSidebarSettings(body.sidebar);
+      } else {
+        store.persist();
+      }
+
+      const settings = { defaultHarnessId: store.state.settings.defaultHarnessId, sidebar: store.sidebarSettings };
       publish('settings:updated', { settings });
       res.json({ settings });
     }),
@@ -343,10 +428,12 @@ export async function createOpenBuddyServer({
   }
 
   function projectRoot(project) {
-    if (!project.path || !fs.existsSync(project.path)) {
-      throw new HttpError(404, '项目目录不存在或已被移动');
+    // Multi-folder groups are rooted at the primary folder for every workspace view.
+    const root = primaryFolderPath(project);
+    if (!root || !fs.existsSync(root)) {
+      throw new HttpError(404, '分组的主要文件夹不存在或已被移动');
     }
-    return project.path;
+    return root;
   }
 
   // Folder view: one directory level inside the project.
@@ -404,7 +491,9 @@ export async function createOpenBuddyServer({
       const project = requireProject(req.params.id);
       const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
       let session = sessionId ? store.getSession(sessionId) : null;
-      if (session && session.projectId !== project.id) session = null;
+      // An ungrouped session (projectId === null) may still contribute artifacts while the user
+      // is looking at the folder it ran in, so only reject a *foreign* group's session.
+      if (session && session.projectId && session.projectId !== project.id) session = null;
       const artifacts = await collectArtifacts(projectRoot(project), session);
       res.json({ artifacts });
     }),

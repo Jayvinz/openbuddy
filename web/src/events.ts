@@ -1,11 +1,24 @@
-import type { ActiveRun, AppState, Message, Project, ServerEvent, Session, SessionMeta, ToolCall } from './types';
+import type {
+  ActiveRun,
+  AppState,
+  Message,
+  Project,
+  ServerEvent,
+  Session,
+  SessionMeta,
+  SidebarSettings,
+  ToolCall,
+} from './types';
 
 function sortSessions(sessions: Session[]): Session[] {
   return [...sessions].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
 }
 
 function sortProjects(projects: Project[]): Project[] {
-  return [...projects].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return [...projects].sort((a, b) => {
+    const bySort = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+    return bySort !== 0 ? bySort : String(a.createdAt).localeCompare(String(b.createdAt));
+  });
 }
 
 function mergeMeta(session: Session, meta?: SessionMeta | null): Session {
@@ -13,11 +26,18 @@ function mergeMeta(session: Session, meta?: SessionMeta | null): Session {
   return {
     ...session,
     title: meta.title ?? session.title,
-    projectId: meta.projectId ?? session.projectId,
+    // `projectId` may legitimately become null (moved out of a group), so only an absent
+    // field means "unchanged" — `??` would swallow the null.
+    projectId: meta.projectId === undefined ? session.projectId : meta.projectId,
     harnessId: meta.harnessId ?? session.harnessId,
     model: meta.model === undefined ? session.model : meta.model,
     needsContext: meta.needsContext === undefined ? session.needsContext : meta.needsContext,
     temporary: meta.temporary === undefined ? session.temporary : meta.temporary,
+    cwd: meta.cwd === undefined ? session.cwd : meta.cwd,
+    worktree: meta.worktree === undefined ? session.worktree : meta.worktree,
+    pinned: meta.pinned === undefined ? session.pinned : meta.pinned,
+    pinOrder: meta.pinOrder === undefined ? session.pinOrder : meta.pinOrder,
+    archivedAt: meta.archivedAt === undefined ? session.archivedAt : meta.archivedAt,
     createdAt: meta.createdAt ?? session.createdAt,
     updatedAt: meta.updatedAt ?? session.updatedAt,
   };
@@ -71,12 +91,19 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
     case 'project:deleted': {
       const projectId = String(evt.projectId || '');
       const removedIds = new Set<string>(Array.isArray(evt.sessionIds) ? (evt.sessionIds as string[]) : []);
+      const detachedIds = new Set<string>(
+        Array.isArray(evt.detachedSessionIds) ? (evt.detachedSessionIds as string[]) : [],
+      );
       const activeRuns = { ...prev.activeRuns };
       for (const id of removedIds) delete activeRuns[id];
       return {
         ...prev,
         projects: prev.projects.filter((p) => p.id !== projectId),
-        sessions: prev.sessions.filter((s) => s.projectId !== projectId && !removedIds.has(s.id)),
+        // Sessions that survived the removal are detached into "recent"; everything else that
+        // pointed at the group is gone.
+        sessions: prev.sessions
+          .filter((s) => !removedIds.has(s.id) || detachedIds.has(s.id))
+          .map((s) => (detachedIds.has(s.id) ? { ...s, projectId: null } : s)),
         activeRuns,
       };
     }
@@ -203,6 +230,20 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
       const activeRuns = removeActiveRun(prev.activeRuns, sid);
       return activeRuns === prev.activeRuns ? prev : { ...prev, activeRuns };
     }
+    case 'projects:reordered': {
+      const order = Array.isArray(evt.projects) ? (evt.projects as { id: string; sortOrder: number }[]) : [];
+      if (order.length === 0) return prev;
+      const byId = new Map(order.map((item) => [item.id, Number(item.sortOrder) || 0]));
+      return {
+        ...prev,
+        projects: sortProjects(
+          prev.projects.map((p) => {
+            const next = byId.get(p.id);
+            return next === undefined ? p : { ...p, sortOrder: next };
+          }),
+        ),
+      };
+    }
     case 'harnesses:updated': {
       const harnesses = evt.harnesses;
       if (!Array.isArray(harnesses)) return prev;
@@ -210,7 +251,14 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
     }
     case 'settings:updated': {
       if (!evt.settings || typeof evt.settings !== 'object') return prev;
-      return { ...prev, settings: { ...prev.settings, ...(evt.settings as { defaultHarnessId: string }) } };
+      const next = evt.settings as { defaultHarnessId?: string; sidebar?: SidebarSettings };
+      return {
+        ...prev,
+        settings: {
+          defaultHarnessId: next.defaultHarnessId ?? prev.settings.defaultHarnessId,
+          sidebar: next.sidebar ?? prev.settings.sidebar,
+        },
+      };
     }
     default:
       return prev;

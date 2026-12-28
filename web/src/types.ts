@@ -39,23 +39,60 @@ export interface Message {
   completedAt?: string;
 }
 
+export interface ProjectFolder {
+  path: string;
+  primary: boolean;
+  displayName: string | null;
+}
+
+export type GroupSortMode = 'updatedAt' | 'manual';
+export type SectionKey = 'pinned' | 'recent' | 'groups';
+
+export interface SidebarSettings {
+  groupSortMode: GroupSortMode;
+  hideOtherSectionsInRecent: boolean;
+  sectionOrder: SectionKey[];
+}
+
 export interface Project {
   id: string;
   name: string;
+  /** Mirrors the primary folder path; kept so existing workspace APIs need no change. */
   path: string;
+  folders: ProjectFolder[];
+  pinned: boolean;
+  pinOrder: number | null;
+  sortOrder: number;
+  sourceKind: 'user' | 'seed';
+  /** Latest activity across the group's tasks — this is what `updatedAt` sorting compares. */
+  lastActivityAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
+export interface WorktreeInfo {
+  /** Grouping anchor: stays at the base repo even after the task is moved. */
+  sourceCwd: string;
+  worktreePath: string;
+  taskBranch: string;
+  baseBranch: string;
+}
+
 export interface Session {
   id: string;
-  projectId: string;
+  /** `null` means ungrouped: the task lives in the "recent" section. */
+  projectId: string | null;
   title: string;
   harnessId: string;
   model: string | null;
   handle?: string | null;
   needsContext: boolean;
   temporary?: boolean;
+  cwd?: string | null;
+  worktree?: WorktreeInfo | null;
+  pinned?: boolean;
+  pinOrder?: number | null;
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
   messages: Message[];
@@ -63,12 +100,17 @@ export interface Session {
 
 export interface SessionMeta {
   id: string;
-  projectId: string;
+  projectId: string | null;
   title: string;
   harnessId: string;
   model: string | null;
   needsContext: boolean;
   temporary?: boolean;
+  cwd?: string | null;
+  worktree?: WorktreeInfo | null;
+  pinned?: boolean;
+  pinOrder?: number | null;
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
   messageCount?: number;
@@ -117,7 +159,7 @@ export interface ActiveRun {
 
 export interface AppState {
   app: AppInfo;
-  settings: { defaultHarnessId: string };
+  settings: { defaultHarnessId: string; sidebar: SidebarSettings };
   harnesses: Harness[];
   projects: Project[];
   sessions: Session[];
@@ -125,7 +167,8 @@ export interface AppState {
 }
 
 export interface Draft {
-  projectId: string;
+  /** `null` = ungrouped draft (recent section). */
+  projectId: string | null;
   harnessId: string;
   model: string;
 }

@@ -1,55 +1,58 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { HttpError, newId, nowIso } from './util.js';
-
-const EMPTY_STATE = () => ({
-  version: 1,
-  settings: { defaultHarnessId: 'omp' },
-  projects: [],
-  sessions: [],
-});
-
-function normalizeForCompare(p) {
-  const resolved = path.resolve(p);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
+import {
+  EMPTY_STATE,
+  MAX_FOLDERS,
+  SCHEMA_VERSION,
+  folderKey,
+  migrateStateToV2,
+  normalizeFolders,
+  normalizeSidebar,
+  primaryFolderPath,
+  validateGroupName,
+} from './schema.js';
 
 function asString(value, max) {
   return String(value ?? '').trim().slice(0, max);
 }
 
+function backupStamp() {
+  return new Date().toISOString().replace(/[:.]/g, '-');
+}
+
 /**
  * Single-file JSON store. Small enough for a local-first MVP, zero native dependencies,
  * and easy to inspect or back up. Writes are atomic (tmp file + rename).
+ *
+ * Schema v2 adds group folders, pinning, manual ordering and ungrouped sessions
+ * (`projectId: null`). See docs/PROJECT_GROUP_ALIGNMENT.md §2.
  */
 export class Store {
   constructor({ dataDir }) {
     this.dataDir = dataDir;
     this.file = path.join(dataDir, 'openbuddy.json');
+    /** Set when a v1 file could not be migrated safely: state stays in memory, disk untouched. */
+    this.readOnly = false;
+    this.migration = { migrated: false, reason: null, backupPath: null };
     this.state = this.#load();
     this.persistTimer = null;
   }
 
   #load() {
+    let raw;
     try {
       if (!fs.existsSync(this.file)) return EMPTY_STATE();
-      const raw = fs.readFileSync(this.file, 'utf8');
-      const parsed = JSON.parse(raw);
-      const state = { ...EMPTY_STATE(), ...parsed };
-      state.settings = { defaultHarnessId: 'omp', ...(parsed.settings || {}) };
-      state.projects = Array.isArray(parsed.projects) ? parsed.projects : [];
-      state.sessions = Array.isArray(parsed.sessions)
-        ? parsed.sessions
-            .filter((s) => !s?.temporary)
-            .map((s) => ({
-              model: null,
-              handle: null,
-              needsContext: false,
-              messages: [],
-              ...s,
-            }))
-        : [];
-      return state;
+      raw = fs.readFileSync(this.file, 'utf8');
+    } catch (error) {
+      console.warn(`[store] 无法读取数据文件：${error.message}`);
+      this.readOnly = true;
+      return EMPTY_STATE();
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
     } catch (error) {
       // Never destroy a corrupt file silently: keep it aside and start clean.
       try {
@@ -58,9 +61,46 @@ export class Store {
         console.warn(`[store] 数据文件损坏，已备份到 ${backup}：${error.message}`);
       } catch {
         console.warn(`[store] 数据文件损坏且无法备份：${error.message}`);
+        this.readOnly = true;
       }
       return EMPTY_STATE();
     }
+
+    const { state, migrated, reason } = migrateStateToV2(parsed);
+
+    if (!migrated) {
+      this.migration = { migrated: false, reason: null, backupPath: null };
+      return state;
+    }
+
+    // v1 -> v2: back up before the first write. If the backup fails we keep the migrated state
+    // in memory but refuse to persist, so the user's original file is never overwritten.
+    const backupPath = `${this.file}.v1-backup-${backupStamp()}`;
+    try {
+      fs.copyFileSync(this.file, backupPath);
+    } catch (error) {
+      console.warn(`[store] 迁移备份失败，已切换到只读模式：${error.message}`);
+      this.readOnly = true;
+      this.migration = { migrated: true, reason, backupPath: null };
+      return state;
+    }
+
+    this.migration = { migrated: true, reason, backupPath };
+    try {
+      this.#writeAtomically(state);
+      console.log(`[store] 数据结构升级完成（${reason}），原文件已备份到 ${backupPath}`);
+    } catch (error) {
+      console.warn(`[store] 迁移写盘失败，已切换到只读模式：${error.message}`);
+      this.readOnly = true;
+    }
+    return state;
+  }
+
+  #writeAtomically(state) {
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
+    fs.renameSync(tmp, this.file);
   }
 
   persist() {
@@ -68,10 +108,11 @@ export class Store {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
-    fs.mkdirSync(this.dataDir, { recursive: true });
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
-    fs.renameSync(tmp, this.file);
+    if (this.readOnly) {
+      console.warn('[store] 当前为只读模式（迁移未能安全落盘），本次修改不会写入磁盘');
+      return;
+    }
+    this.#writeAtomically(this.state);
   }
 
   /** Throttle writes while tokens stream; critical mutations call persist() directly. */
@@ -95,25 +136,73 @@ export class Store {
     }
   }
 
-  // ---------- Projects ----------
+  // ---------- Projects (groups) ----------
 
+  /**
+   * Manual order is the stored order; `updatedAt` mode is resolved by the caller (sidebar) so
+   * the store stays a dumb, predictable container.
+   */
   listProjects() {
-    return [...this.state.projects].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    return [...this.state.projects].sort((a, b) => {
+      const bySort = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+      return bySort !== 0 ? bySort : String(a.createdAt).localeCompare(String(b.createdAt));
+    });
   }
 
   getProject(id) {
+    if (!id) return null;
     return this.state.projects.find((p) => p.id === id) || null;
   }
 
-  createProject({ name, projectPath }) {
-    const normalized = normalizeForCompare(projectPath);
-    const duplicate = this.state.projects.find((p) => normalizeForCompare(p.path) === normalized);
-    if (duplicate) throw new HttpError(409, `该目录已作为项目「${duplicate.name}」存在`);
+  /**
+   * Group names must be unique (case-sensitive, like WorkBuddy).
+   *
+   * `strict: false` is deliberate: decision D was the *union* of both rename paths, i.e.
+   * width <= 32 plus illegal characters. OpenBuddy names are pure display names that never
+   * become real directories, so rejecting `con`/`aux` would only surprise users.
+   */
+  #assertGroupName(name, excludeId = null) {
+    const result = validateGroupName(name, { siblings: this.state.projects, excludeId, strict: false });
+    if (!result.ok) {
+      throw new HttpError(result.reason === 'duplicate' ? 409 : 400, result.message);
+    }
+    return result.name;
+  }
+
+  #nextSortOrder() {
+    const max = this.state.projects.reduce((acc, p) => Math.max(acc, Number(p.sortOrder) || 0), -1);
+    return max + 1;
+  }
+
+  #nextPinOrder() {
+    const values = this.state.projects
+      .filter((p) => p.pinned && Number.isFinite(p.pinOrder))
+      .map((p) => Number(p.pinOrder));
+    const sessionValues = this.state.sessions
+      .filter((s) => s.pinned && Number.isFinite(s.pinOrder))
+      .map((s) => Number(s.pinOrder));
+    return [...values, ...sessionValues].reduce((acc, n) => Math.max(acc, n), -1) + 1;
+  }
+
+  createProject({ name, projectPath, folders } = {}) {
+    const normalized = normalizeFolders(folders, { legacyPath: projectPath });
+    if (normalized.length === 0) throw new HttpError(400, '请至少关联一个文件夹');
+
+    const primary = primaryFolderPath({ folders: normalized });
+    const duplicate = this.state.projects.find((p) => folderKey(primaryFolderPath(p)) === folderKey(primary));
+    if (duplicate) throw new HttpError(409, `该目录已作为分组「${duplicate.name}」存在`);
+
     const now = nowIso();
     const project = {
       id: newId('prj'),
-      name: asString(name, 60) || path.basename(projectPath) || projectPath,
-      path: projectPath,
+      name: this.#assertGroupName(asString(name, 120) || path.basename(primary) || primary),
+      path: primary,
+      folders: normalized,
+      pinned: false,
+      pinOrder: null,
+      sortOrder: this.#nextSortOrder(),
+      sourceKind: 'user',
+      lastActivityAt: now,
       createdAt: now,
       updatedAt: now,
     };
@@ -122,27 +211,126 @@ export class Store {
     return project;
   }
 
-  updateProject(id, patch) {
+  updateProject(id, patch = {}) {
     const project = this.getProject(id);
-    if (!project) throw new HttpError(404, '项目不存在');
+    if (!project) throw new HttpError(404, '分组不存在');
+
     if (patch.name !== undefined) {
-      const name = asString(patch.name, 60);
-      if (!name) throw new HttpError(400, '项目名称不能为空');
-      project.name = name;
+      project.name = this.#assertGroupName(patch.name, project.id);
     }
+
+    if (patch.folders !== undefined) {
+      const normalized = normalizeFolders(patch.folders, { legacyPath: project.path });
+      if (normalized.length === 0) throw new HttpError(400, '请至少关联一个文件夹');
+      const primary = primaryFolderPath({ folders: normalized });
+      const conflict = this.state.projects.find(
+        (p) => p.id !== project.id && folderKey(primaryFolderPath(p)) === folderKey(primary),
+      );
+      if (conflict) throw new HttpError(409, `该文件夹已作为分组「${conflict.name}」存在`);
+      project.folders = normalized;
+      // `path` mirrors the primary folder so every existing workspace endpoint keeps working.
+      project.path = primary;
+    }
+
+    if (patch.pinned !== undefined) {
+      project.pinned = Boolean(patch.pinned);
+      project.pinOrder = project.pinned ? this.#nextPinOrder() : null;
+    }
+
+    if (patch.sortOrder !== undefined && Number.isFinite(Number(patch.sortOrder))) {
+      project.sortOrder = Number(patch.sortOrder);
+    }
+
     project.updatedAt = nowIso();
     this.persist();
     return project;
   }
 
-  deleteProject(id) {
-    const project = this.getProject(id);
-    if (!project) throw new HttpError(404, '项目不存在');
-    const sessionIds = this.state.sessions.filter((s) => s.projectId === id).map((s) => s.id);
-    this.state.projects = this.state.projects.filter((p) => p.id !== id);
-    this.state.sessions = this.state.sessions.filter((s) => s.projectId !== id);
+  /**
+   * Persist a manual order. Only the ids that exist are applied; unknown ids are ignored so a
+   * stale client cannot wipe the ordering.
+   */
+  reorderProjects(ids = []) {
+    const positions = new Map();
+    ids.forEach((id, index) => {
+      if (typeof id === 'string') positions.set(id, index);
+    });
+    if (positions.size === 0) return this.listProjects();
+
+    const ordered = this.state.projects.filter((p) => positions.has(p.id));
+    let cursor = positions.size;
+    for (const project of ordered) project.sortOrder = positions.get(project.id);
+    for (const project of this.state.projects) {
+      if (!positions.has(project.id)) project.sortOrder = cursor++;
+    }
     this.persist();
-    return { projectId: id, sessionIds };
+    return this.listProjects();
+  }
+
+  setProjectPinned(id, pinned) {
+    return this.updateProject(id, { pinned });
+  }
+
+  /**
+   * Remove a group.
+   *
+   * Two semantics, both non-destructive to local files:
+   * - `deleteSessions: true`  -> the group and its sessions are deleted (legacy behaviour)
+   * - `deleteSessions: false` -> the group disappears, sessions survive with `projectId: null`
+   *   so they land in the "recent" section (WorkBuddy's default). Callers must only use this
+   *   once the recent section exists, otherwise the tasks become invisible in the UI.
+   */
+  removeProject(id, { deleteSessions = true } = {}) {
+    const project = this.getProject(id);
+    if (!project) throw new HttpError(404, '分组不存在');
+
+    const owned = this.state.sessions.filter((s) => s.projectId === id);
+    const sessionIds = owned.map((s) => s.id);
+
+    // Detach sessions so they survive in the "recent" section. `cwd` is intentionally left
+    // untouched: it remains the folder the kernel actually ran in, and worktree tasks must keep
+    // pointing at their own worktree path.
+    const detachedSessionIds = [];
+    if (!deleteSessions) {
+      for (const session of owned) {
+        session.projectId = null;
+        detachedSessionIds.push(session.id);
+      }
+    }
+
+    this.state.projects = this.state.projects.filter((p) => p.id !== id);
+    if (deleteSessions) {
+      this.state.sessions = this.state.sessions.filter((s) => s.projectId !== id);
+    }
+    this.persist();
+    return { projectId: id, sessionIds, detachedSessionIds, sessionsDeleted: deleteSessions };
+  }
+
+  /** Keep-alive alias for the legacy delete route. */
+  deleteProject(id) {
+    return this.removeProject(id, { deleteSessions: true });
+  }
+
+  touchProjectActivity(projectId, iso = nowIso()) {
+    const project = this.getProject(projectId);
+    if (!project) return null;
+    if (!project.lastActivityAt || String(iso) >= String(project.lastActivityAt)) {
+      project.lastActivityAt = iso;
+    }
+    return project;
+  }
+
+  // ---------- Settings ----------
+
+  get sidebarSettings() {
+    return normalizeSidebar(this.state.settings?.sidebar);
+  }
+
+  updateSidebarSettings(patch = {}) {
+    const next = normalizeSidebar({ ...this.sidebarSettings, ...patch });
+    this.state.settings.sidebar = next;
+    this.persist();
+    return next;
   }
 
   // ---------- Sessions ----------
@@ -155,13 +343,26 @@ export class Store {
     return this.state.sessions.find((s) => s.id === id) || null;
   }
 
-  createSession({ projectId, harnessId, model = null, handle = null, temporary = false }) {
-    const project = this.getProject(projectId);
-    if (!project) throw new HttpError(404, '项目不存在');
+  /**
+   * Resolve the working directory for a session: an explicit `cwd` (worktree) wins, then the
+   * owning project's primary folder.
+   */
+  resolveSessionCwd(session) {
+    if (!session) return null;
+    if (session.worktree?.worktreePath) return session.worktree.worktreePath;
+    if (session.cwd) return session.cwd;
+    const project = this.getProject(session.projectId);
+    return project ? primaryFolderPath(project) : null;
+  }
+
+  createSession({ projectId = null, harnessId, model = null, handle = null, temporary = false, cwd = null } = {}) {
+    const project = projectId ? this.getProject(projectId) : null;
+    if (projectId && !project) throw new HttpError(404, '分组不存在');
+
     const now = nowIso();
     const session = {
       id: newId('ses'),
-      projectId,
+      projectId: project ? project.id : null,
       title: '新会话',
       harnessId,
       model: model || null,
@@ -169,12 +370,20 @@ export class Store {
       handleConfirmed: false,
       needsContext: false,
       temporary: Boolean(temporary),
+      cwd: cwd || (project ? primaryFolderPath(project) : null),
+      worktree: null,
+      pinned: false,
+      pinOrder: null,
+      archivedAt: null,
       createdAt: now,
       updatedAt: now,
       messages: [],
     };
     this.state.sessions.push(session);
-    project.updatedAt = now;
+    if (project) {
+      project.updatedAt = now;
+      project.lastActivityAt = now;
+    }
     this.persist();
     return session;
   }
@@ -183,21 +392,27 @@ export class Store {
   sessionMeta(session) {
     return {
       id: session.id,
-      projectId: session.projectId,
+      projectId: session.projectId ?? null,
       title: session.title,
       harnessId: session.harnessId,
       model: session.model || null,
       needsContext: Boolean(session.needsContext),
       temporary: Boolean(session.temporary),
+      cwd: session.cwd ?? null,
+      worktree: session.worktree ?? null,
+      pinned: Boolean(session.pinned),
+      pinOrder: session.pinOrder ?? null,
+      archivedAt: session.archivedAt ?? null,
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
       messageCount: session.messages.length,
     };
   }
 
-  updateSession(id, patch) {
+  updateSession(id, patch = {}) {
     const session = this.getSession(id);
     if (!session) throw new HttpError(404, '会话不存在');
+
     if (patch.title !== undefined) {
       const title = asString(patch.title, 80);
       if (!title) throw new HttpError(400, '会话标题不能为空');
@@ -207,11 +422,53 @@ export class Store {
       const model = asString(patch.model, 120);
       session.model = model || null;
     }
+    if (patch.cwd !== undefined) {
+      session.cwd = patch.cwd ? String(patch.cwd) : null;
+    }
+    if (patch.pinned !== undefined) {
+      session.pinned = Boolean(patch.pinned);
+      session.pinOrder = session.pinned ? this.#nextPinOrder() : null;
+    }
+    if (patch.projectId !== undefined) {
+      this.#moveSessionToProject(session, patch.projectId);
+    }
+
     session.updatedAt = nowIso();
-    const project = this.getProject(session.projectId);
-    if (project) project.updatedAt = session.updatedAt;
+    if (session.projectId) this.touchProjectActivity(session.projectId, session.updatedAt);
     this.persist();
     return session;
+  }
+
+  /** Explicit "move to group" action; `null` detaches the session into "recent". */
+  setSessionProject(sessionId, projectId) {
+    const session = this.getSession(sessionId);
+    if (!session) throw new HttpError(404, '会话不存在');
+    this.#moveSessionToProject(session, projectId);
+    session.updatedAt = nowIso();
+    if (session.projectId) this.touchProjectActivity(session.projectId, session.updatedAt);
+    this.persist();
+    return session;
+  }
+
+  #moveSessionToProject(session, projectId) {
+    const target = projectId ? this.getProject(projectId) : null;
+    if (projectId && !target) throw new HttpError(404, '目标分组不存在');
+
+    const previousCwd = session.cwd;
+    const previousOwner = this.getProject(session.projectId);
+    session.projectId = target ? target.id : null;
+
+    // Keep `cwd` honest: when it still pointed at the old group's primary folder, follow the
+    // move. A worktree path or a user-set cwd is never rewritten.
+    const wasBoundToPrevious =
+      !!previousOwner && !!previousCwd && folderKey(previousCwd) === folderKey(primaryFolderPath(previousOwner));
+    if (!session.worktree && (!previousCwd || wasBoundToPrevious)) {
+      session.cwd = target ? primaryFolderPath(target) : previousCwd;
+    }
+  }
+
+  setSessionPinned(id, pinned) {
+    return this.updateSession(id, { pinned });
   }
 
   deleteSession(id) {
@@ -219,6 +476,8 @@ export class Store {
     if (!session) throw new HttpError(404, '会话不存在');
     this.state.sessions = this.state.sessions.filter((s) => s.id !== id);
     this.persist();
-    return { sessionId: id, projectId: session.projectId };
+    return { sessionId: id, projectId: session.projectId ?? null };
   }
 }
+
+export { SCHEMA_VERSION, MAX_FOLDERS };

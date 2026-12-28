@@ -72,22 +72,36 @@ export function Sidebar({
   }, [menuProject]);
 
   const projects = useMemo(
-    () => [...state.projects].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))),
+    () =>
+      [...state.projects].sort((a, b) => {
+        const bySort = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+        return bySort !== 0 ? bySort : String(a.createdAt).localeCompare(String(b.createdAt));
+      }),
     [state.projects],
   );
 
   const sessionsByProject = useMemo(() => {
     const map = new Map<string, Session[]>();
     const sorted = state.sessions
-      .filter((session) => !session.temporary)
+      .filter((session) => !session.temporary && session.projectId)
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
     for (const session of sorted) {
-      const list = map.get(session.projectId) || [];
+      // Guarded by the filter above; ungrouped tasks belong to the "recent" section.
+      const key = session.projectId as string;
+      const list = map.get(key) || [];
       list.push(session);
-      map.set(session.projectId, list);
+      map.set(key, list);
     }
     return map;
   }, [state.sessions]);
+
+  const ungrouped = useMemo(
+    () =>
+      state.sessions
+        .filter((session) => !session.temporary && !session.projectId)
+        .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))),
+    [state.sessions],
+  );
 
   const availableCount = state.harnesses.filter((h) => h.available).length;
 
@@ -127,6 +141,59 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-scroll">
+        {ungrouped.length > 0 ? (
+          <section className="project-block recent-block">
+            <div className="project-head">
+              <span className="project-main recent-main" title="未归组的任务会出现在这里">
+                <span className="recent-label">最近</span>
+                <span className="project-count">{ungrouped.length}</span>
+              </span>
+            </div>
+            <div className="project-sessions">
+              {ungrouped.map((session) => {
+                const running = Boolean(state.activeRuns[session.id]);
+                const harness = state.harnesses.find((h) => h.id === session.harnessId);
+                const active = activeSessionId === session.id;
+                return (
+                  <div
+                    key={session.id}
+                    className={`session-row ${active ? 'active' : ''} ${running ? 'is-running' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="session-main"
+                      onClick={() => onSelectSession(session.id)}
+                      title={session.title}
+                    >
+                      {running ? (
+                        <Loader2 size={13} className="session-spinner" />
+                      ) : (
+                        <span className="session-status-dot" style={{ background: harness?.accent || '#8a928d' }} />
+                      )}
+                      <span className="session-title">{session.title}</span>
+                      {!running ? (
+                        <span className="session-kernel">{kernelShortLabel(harness, session.harnessId)}</span>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      className="session-delete"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onDeleteSession(session);
+                      }}
+                      title="删除会话"
+                      aria-label={`删除会话 ${session.title}`}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ) : null}
+
         {projects.length === 0 ? (
           <div className="sidebar-empty">
             <div className="sidebar-empty-icon">

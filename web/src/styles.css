@@ -788,6 +788,25 @@ kbd {
   flex: none;
 }
 
+/* "Recent" section: ungrouped tasks (projectId = null), e.g. after removing a group. */
+.recent-block {
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed rgba(26, 30, 27, 0.09);
+}
+
+.recent-main {
+  cursor: default;
+  gap: 8px;
+}
+
+.recent-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-3);
+}
+
 .proj-action {
   width: 25px;
   height: 25px;

@@ -8,6 +8,7 @@ import type {
   ProjectFile,
   Session,
   SessionMeta,
+  SidebarSettings,
 } from './types';
 
 export class ApiError extends Error {
@@ -57,37 +58,53 @@ export const api = {
 
   probeHarnesses: () => request<{ harnesses: Harness[] }>('/api/harnesses/probe', { method: 'POST' }),
 
-  createProject: (payload: { name?: string; path: string }) =>
+  createProject: (payload: { name?: string; path?: string; folders?: { path: string; primary?: boolean }[] }) =>
     request<{ project: Project; createdDirectory: boolean }>('/api/projects', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  updateProject: (id: string, payload: { name?: string }) =>
+  updateProject: (id: string, payload: { name?: string; pinned?: boolean; path?: string; folders?: { path: string; primary?: boolean }[] }) =>
     request<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
-  deleteProject: (id: string) =>
-    request<{ ok: true; projectId: string; sessionIds: string[] }>(`/api/projects/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
+  reorderProjects: (order: string[]) =>
+    request<{ projects: Project[] }>('/api/projects/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ order }),
     }),
 
-  createSession: (payload: { projectId: string; harnessId?: string; model?: string | null; temporary?: boolean }) =>
+  deleteProject: (id: string, payload: { deleteSessions?: boolean } = {}) =>
+    request<{ ok: true; projectId: string; sessionIds: string[]; detachedSessionIds: string[] }>(
+      `/api/projects/${encodeURIComponent(id)}`,
+      { method: 'DELETE', body: JSON.stringify(payload) },
+    ),
+
+  createSession: (payload: {
+    projectId: string | null;
+    harnessId?: string;
+    model?: string | null;
+    temporary?: boolean;
+    cwd?: string | null;
+  }) =>
     request<{ session: Session }>('/api/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  updateSession: (id: string, payload: { title?: string; harnessId?: string; model?: string | null }) =>
+  updateSession: (
+    id: string,
+    payload: { title?: string; harnessId?: string; model?: string | null; projectId?: string | null; pinned?: boolean },
+  ) =>
     request<{ session: SessionMeta; harnessChanged: boolean; contextMigrated: boolean }>(
       `/api/sessions/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify(payload) },
     ),
 
   deleteSession: (id: string) =>
-    request<{ ok: true; sessionId: string; projectId: string }>(`/api/sessions/${encodeURIComponent(id)}`, {
+    request<{ ok: true; sessionId: string; projectId: string | null }>(`/api/sessions/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
 
@@ -118,8 +135,8 @@ export const api = {
       `/api/projects/${encodeURIComponent(id)}/artifacts${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`,
     ),
 
-  updateSettings: (payload: { defaultHarnessId: string }) =>
-    request<{ settings: { defaultHarnessId: string } }>('/api/settings', {
+  updateSettings: (payload: { defaultHarnessId?: string; sidebar?: Partial<SidebarSettings> }) =>
+    request<{ settings: { defaultHarnessId: string; sidebar: SidebarSettings } }>('/api/settings', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),

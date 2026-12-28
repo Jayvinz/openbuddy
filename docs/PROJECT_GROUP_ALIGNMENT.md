@@ -1,0 +1,1156 @@
+# 项目 / 分组管理：WorkBuddy 功能对齐需求文档
+
+> 版本：v1.1 · 2026-12-28
+> 范围：左侧栏的「分组（项目）→ 任务（会话）」管理能力，含**分组内 `+` 新建会话时的 Worktree 独立工作区选项**
+> 目标：**严格复刻 WorkBuddy 的分组管理体验**，把当前 OpenBuddy 的「一目录一项目、只能重命名和移除」升级为与 WorkBuddy 一致的分组模型。
+> 本文只描述「要对齐成什么」与「为什么」，不包含实现代码。实现方案见后续技术设计。
+>
+> **v1.1 变更**：决策点 A/B/C/D 已确认（§8）；新增第 6 章 Worktree 完整规格；新增决策点 E；实施计划与验收清单补充 Worktree 条目。
+
+---
+
+## 0. 调研方法与证据链
+
+本次差距分析不靠截图或记忆推断，而是直接读取本机 WorkBuddy 桌面端（`5.14.1`）的三类一手材料，三者互相校验：
+
+| 证据来源 | 路径 | 用途 |
+| --- | --- | --- |
+| **数据模型（权威）** | `~/.workbuddy/workbuddy.db` 中 `spaces` / `space_folders` / `space_library_folders` / `sessions` 表的 `CREATE TABLE` DDL 与实际数据 | 确认字段、约束、排序语义、删除语义 |
+| **文案与交互词表（权威）** | `app.asar` → `renderer/assets/zh-cn-D4sE33qk.js`（14,565 条键） | 确认每一个菜单项、空状态、错误提示的**确切文案** |
+| **行为逻辑** | `app.asar` → `renderer/assets/src-GJTD7FZ0.js`（侧栏控制器）、`slot-CXyQzLy2.js`（分组编辑器 + Worktree 选择器）、`home-Bbg0LEOz.js`（新建任务 + worktree 创建）、`main/server.js`（`TaskListService` + `createWorktreeTaskService`）、`file-path-z1DmwB3h.js`（名称校验） | 确认排序模式、置顶布局、上限常量、校验规则、worktree 命名与回滚 |
+| **Worktree 运行时数据** | `~/.workbuddy/app/session/Local Storage/leveldb/*` 中的 `cb:worktree-source-map` | 证实 `worktreePath → sourceCwd` 映射真实存在（§6.3） |
+
+关键常量与结论均可复核：
+- 分组关联文件夹上限 = **16**（`spaceEditor.limitReached` 传参 `{max:16}`）
+- 分组名称上限 = **32 宽度单位**（ASCII 记 1、CJK 记 2，即最多 16 个汉字或 32 个字符）
+- 侧栏快速重命名上限 = **255 字符**，禁用 `\ / : * ? " < > |`，保留名 `con prn aux nul com1-9 lpt1-9`
+- 分组/任务列表单页上限 = **100**
+- 侧栏布局标识 = `pinnedRecentSpaces`（置顶 → 最近 → 分组）
+- 排序模式只有两种：`updatedAt`（默认）与 `manual`
+- Worktree 软提醒阈值 = **25**，硬上限 = **50**（`OB=50`）
+- Worktree 根目录默认 = `~/WorkBuddy/Worktrees`，目录 `/<仓库名>/<分支slug>-<8位hex>`，分支 `workbuddy/<dirName>`
+
+---
+
+## 1. 结论摘要：差距总览
+
+> **调研边界说明**：以下结论来自对 `workbuddy.db` DDL 与实际数据、`zh-cn` 语言包词表、以及渲染/主进程 bundle 逻辑的静态分析。**未做**逐像素的视觉测量（间距、字号、颜色值），也未做交互录制。因此本文对「有哪些行为、文案是什么、规则是什么」是可信的；对「精确到 px 的视觉还原」只给出方向性描述，实施时需以实机截图为准逐个校准。
+
+### 1.1 一句话结论
+
+OpenBuddy 现在实现的是「**项目 = 一个本地目录，会话挂在其下**」，只有增、删、改名、复制路径 4 个动作；WorkBuddy 实现的是「**分组 = 一个可命名的任务容器，绑定 1~16 个本地文件夹**」，围绕它有一整套组织能力（置顶、手动排序、未归组收件箱、搜索、筛选、批量、拖拽、归档、文件夹失效检测）。
+
+差距不是「少几个按钮」，而是**缺少三层结构**：置顶层、未归组层（最近）、分组层。
+
+### 1.2 差距矩阵
+
+等级：`P0` = 不做就等于没对齐；`P1` = 明显影响日常使用；`P2` = 有则更好。
+
+| # | 维度 | WorkBuddy 行为 | OpenBuddy 现状 | 等级 |
+| --- | --- | --- | --- | --- |
+| 1 | 列表结构 | 三个分区：**置顶** → **最近** → **分组**（`layout: pinnedRecentSpaces`） | 只有一个扁平「项目」分区，按 `createdAt` 倒序 | **P0** |
+| 2 | 未归组任务 | 「最近」分区收纳所有**未加入分组、未置顶**的任务 | 不存在。会话必须属于某个项目，无法脱离 | **P0** |
+| 3 | 分组绑定文件夹 | 1 个分组可关联 **1~16** 个文件夹，可指定「主要文件夹」 | 项目 = 恰好 1 个目录，无多文件夹概念，无主要概念 | **P0** |
+| 4 | 置顶 | 任务和分组都可置顶；置顶区是**混合有序列表**，可拖拽调序；空区提示「拖到此处置顶」 | 无 | **P0** |
+| 5 | 分组排序 | 两种模式：`更新时间排序`（默认）/ `手动排序`（可拖拽）；切换有引导气泡 | 硬编码 `createdAt` 倒序 | **P0** |
+| 6 | 分组编辑器 | 新建/编辑弹窗：名称 + 关联文件夹列表（增删、设为主要、失效标记）+ 说明文案 | 只有「新建项目」：名称 + 单个路径输入框 | **P0** |
+| 7 | 分组右键菜单 | `编辑分组` / `在 CodeBuddy 打开` / `移除分组` | `重命名项目` / `复制路径` / `移除项目` | **P1** |
+| 8 | 移除分组语义 | **保留**分组内任务（仅解除归属），可勾选「同时删除该分组下的所有对话」 | 无条件级联删除该项目下所有会话 | **P0** |
+| 9 | 重命名语义 | 弹窗副标题明示「仅修改显示名称，不会改变实际文件夹路径」 | 只改 `name`，语义碰巧一致但无提示 | **P2** |
+| 10 | 新建分组 | 命名后**在本机自动创建同名文件夹**（默认工作空间根目录下） | 目录不存在时自动创建（语义接近但要显式填路径） | **P1** |
+| 11 | 任务移到分组 | 任务右键 `移动到分组` → 分组选择器（含 `保存到新分组`、`不选择分组`） | 无。会话 `projectId` 不可变 | **P0** |
+| 12 | 拖拽 | 任务拖入分组 / 拖出分组 / 拖到置顶 / 分组之间拖拽调序；有插入位置指示线 | 无 | **P1** |
+| 13 | 单元格展开 | 分组默认只显示前 N 条，底部「显示更多」 | 全部渲染 | **P1** |
+| 14 | 折叠 | 分组可折叠；分组头右键 `折叠所有分组 / 展开所有分组` | 每个项目可折叠，但**无全部折叠**，且无右键菜单 | **P1** |
+| 15 | 搜索 | 顶部搜索任务：结果计数、上下切换、Enter 打开、Esc 关闭 | 无 | **P1** |
+| 16 | 筛选 | 状态（进行中/待处理/已完成/失败/规划中/已归档）+ 时间（今天/昨天/近 7 天/近 30 天/自定义） | 无 | **P2** |
+| 17 | 批量操作 | 全选 / 已选 N 项 / 批量归档 / 批量删除 / 进度条 / 可中止 | 无 | **P2** |
+| 18 | 归档 | 任务可归档，归档后从列表移除，在「设置 → 数据管理 → 已归档的任务」恢复 | 无 | **P2** |
+| 19 | 会话状态标识 | 运行中/失败/待确认/未读 分组头上的状态小旗标 | 有运行中转圈 + 内核色点，无失败/未读聚合标识 | **P2** |
+| 20 | 悬停卡 | 悬停任务显示：更新于 X、所属分组、代码开发/日常办公、本地电脑/云电脑 | 只有原生 `title` | **P2** |
+| 21 | 文件夹失效检测 | 点击分组内「新建任务」时校验文件夹存在，缺失提示「文件夹不存在，可能已被重命名或删除」 | 无（后端 `projectRoot()` 抛 404，但只在调用右侧面板时才暴露） | **P1** |
+| 22 | 空状态 | `暂无任务` + `点击上方按钮开始新任务` | 有一致的空状态 | ✅ 已对齐 |
+| 23 | 折叠状态持久化 | 不持久化（仅会话内） | 不持久化 | ✅ 已对齐 |
+| 24 | 分组名称校验 | 完整编辑器：32 宽度单位 + 区分大小写去重；快速重命名：255 字符 + 非法字符 + 保留名 + 同级重名 | 空值校验 + 60 字符截断 + 同目录去重 | **P1** |
+| 25 | 任务数量显示 | 分组行显示任务总数（不受展开条数影响） | 显示会话数 | ✅ 基本对齐 |
+| 26 | 会话数量上限 | 有上限提示「会话数量已达上限」，引导归档或删除 | 无 | **P2** |
+| 27 | **Worktree：随任务创建** | 分组点 `+` 后，输入框工具栏可开「本次使用 Worktree」，选基线分支，发送时创建独立工作区；失败自动回退为普通任务 | 无。会话 `cwd` 恒等于项目目录 | **P0** |
+| 28 | **Worktree：命名规则** | 目录 `<分支slug>-<8位hex>`，分支 `workbuddy/<dirName>`，根目录 `~/WorkBuddy/Worktrees/<仓库名>/` | 无 | **P0** |
+| 29 | **Worktree：任务归属** | worktree 任务通过 `sourceCwd` 映射仍归原分组，不掉进「最近」 | 无 | **P0** |
+| 30 | **Worktree：删除确认** | 三层确认（普通/ worktree / worktree+清理），默认**不**删文件与分支，有未提交改动时红字警告 | 无 | **P0** |
+| 31 | **Worktree：上限** | 25 软提醒 + 50 硬上限，达上限禁用开关与发送 | 无 | **P1** |
+| 32 | Worktree：批量清理向导 / 分支切换 dirty 三选一 | 按天数或全部清理、风险明细、强制删除；切换分支时提交/暂存/丢弃 | 无 | **P2**（本次不做，见 §6.8） |
+
+### 1.3 已经对齐、不要改坏的部分
+
+以下行为当前已经与 WorkBuddy 一致，改造时必须保留：
+
+- 分组行的折叠箭头 + 彩色文件夹图标 + 名称 + 计数 + `+` 新建 + `…` 更多 的**行结构与信息位**。
+- 折叠状态**不跨会话持久化**。
+- 「点击 `+` 进入草稿，首次发送才落盘」——WorkBuddy 同样是先建空任务再发消息，OpenBuddy 的草稿策略更干净，不应为了对齐而退化。
+- 空状态层级（标题 + 描述 + 行动按钮）。
+
+---
+
+## 2. 目标模型
+
+### 2.1 术语映射
+
+对齐后 **弃用「项目」这个词**，统一叫「**分组**」，避免与 WorkBuddy 的「项目（团队协作）」概念撞车。
+
+| WorkBuddy | OpenBuddy 目标 | 说明 |
+| --- | --- | --- |
+| `spaces`（分组） | `Project` 改造为 `Group` | 保留现有 ID 前缀语义，字段扩展 |
+| `space_folders`（关联文件夹） | `GroupFolder[]` | 新增；`Project.path` 降级为「主要文件夹」 |
+| 任务 / Task / 会话 | `Session` | 保持不变，`projectId` 允许为 `null` |
+| 置顶 / pinned | `pinned` + `pinOrder` | 新增 |
+| 最近 / 未归组 | `session.projectId === null` | 新增状态 |
+| 已归档 | `archivedAt` | 新增（P2） |
+| 工作空间根目录 | `workspaceRoot` | 复用现有 `AppInfo.workspaceRoot` |
+
+### 2.2 数据模型（对齐后）
+
+```jsonc
+{
+  "version": 2,
+  "settings": {
+    "defaultHarnessId": "omp",
+    "sidebar": {
+      "groupSortMode": "updatedAt",      // updatedAt | manual，默认 updatedAt
+      "hideOtherSectionsInRecent": true, // 对齐 WorkBuddy 默认值
+      "sectionOrder": ["recent", "groups"]
+    }
+  },
+
+  "projects": [
+    {
+      "id": "prj_562e2b464646",
+      "name": "openbuddy",              // 显示名，最长 32 宽度单位
+      "path": "D:\\Repo\\openbuddy",     // = primaryFolderPath，保留兼容
+      "folders": [                       // 新增：1~16 个关联文件夹，有序
+        { "path": "D:\\Repo\\openbuddy", "primary": true, "displayName": null },
+        { "path": "D:\\Repo\\openbuddy-docs", "primary": false, "displayName": null }
+      ],
+      "pinned": false,                    // 新增
+      "pinOrder": null,                   // 新增：置顶区内的序号，非置顶为 null
+      "sortOrder": 0,                     // 新增：手动排序模式下的分组序号
+      "sourceKind": "user",               // user | seed（seed = 自动迁移产生）
+      "createdAt": "…",
+      "updatedAt": "…"
+    }
+  ],
+
+  "sessions": [
+    {
+      "id": "ses_1df449d017fa",
+      "projectId": "prj_562e2b464646",    // ★ 允许为 null（未归组，出现在「最近」）
+      "title": "…",
+      "cwd": "D:\\Repo\\openbuddy",        // 内核进程实际工作目录；有 worktree 时为 worktree 路径
+      "worktree": null,                   // 新增：worktree 任务才有；见 §7.4
+      "pinned": false,                    // 新增
+      "pinOrder": null,                   // 新增
+      "archivedAt": null,                 // 新增（P2）
+      "createdAt": "…",
+      "updatedAt": "…",
+      "messages": []
+    }
+  ]
+}
+```
+
+`worktree` 非空时的形状：
+
+```jsonc
+"worktree": {
+  "sourceCwd": "D:\\Repo\\openbuddy",                       // 归组依据，不随任务移动改变
+  "worktreePath": "C:/Users/garen/WorkBuddy/Worktrees/openbuddy/main-05fbc2c2",
+  "taskBranch": "workbuddy/main-05fbc2c2",
+  "baseBranch": "main"
+}
+```
+
+**关键约束**
+
+1. `folders` 至少 1 项；`primary: true` 恰好 1 项。`path` 字段与主要文件夹的 `path` 始终同步（用于右侧工作台、git 变更、产物列表等所有已有接口）。
+2. 关联文件夹**去重**：同一分组内不允许同一路径出现两次（对齐 WorkBuddy `space_folders` 的 `PRIMARY KEY (space_id, path)`）。
+3. 跨分组允许同一文件夹（WorkBuddy 允许，`space_folders` 主键只约束单分组内）。
+4. 会话归属**二选一**：要么属于某个分组，要么 `projectId = null`。不存在「属于多个分组」。
+5. 置顶顺序用**独立字段 `pinOrder`** 承载，不掺杂 `sortOrder`，因为 WorkBuddy 的置顶区是**任务与分组的混合有序列表**（`pinnedLayoutItemKey = kind:id`）。B1 已确认，采用任务+分组混合置顶。
+6. `worktree` 非空时，`cwd === worktree.worktreePath`；归组与「所属分组」展示一律以 `worktree.sourceCwd` 为准（§6.3）。
+
+### 2.3 迁移（v1 → v2）
+
+必须**无损、可回滚、幂等**：
+
+1. 每个 `Project` → `folders = [{ path: project.path, primary: true }]`，`pinned = false`，`sortOrder = 按当前 createdAt 倒序生成的连续整数`（保证升级后视觉顺序与升级前完全一致）。
+2. 每个 `Session.projectId` 保持不变 → **升级后没有任何会话进入「最近」**，用户不会看到列表"突然空了"。
+3. `settings.sidebar` 写入默认值：`groupSortMode: 'updatedAt'`、`hideOtherSectionsInRecent: true`。
+4. 迁移写盘前先 `copy openbuddy.json → openbuddy.json.v1-backup-<ts>`，失败则整体放弃迁移并继续以 v1 只读方式运行（不让用户丢数据）。
+5. 迁移只跑一次：`version: 2` 即为完成标记。
+
+**已实现的补充规则**（`server/schema.js` / `server/store.js`，超出原方案的三条必要细化）：
+
+| 规则 | 原因 |
+| --- | --- |
+| 已有显式 `sortOrder` 时**保留原值**，只有 v1 记录才从 `createdAt` 重建顺序 | 否则每次加载都会把手动排序抹平（v2→v2 也必须幂等） |
+| `projectId` 指向**已不存在的分组**时置为 `null`，任务进入「最近」 | 悬空引用会让会话在所有分区都不可见，等于隐形丢数据 |
+| `cwd` 从所属分组的主要文件夹**回填** | 未归组任务需要独立工作目录才能继续运行（见 §7.2 与 `resolveSessionCwd`） |
+| 迁移写盘失败时进入**只读模式**（内存用 v2，磁盘保持 v1） | 比"回退 v1 运行"更简单，且绝不会覆盖用户原文件 |
+
+> 关于 `version` 缺失的历史文件：`version` 不等于 `2` 一律视为需要迁移，因此早期无版本号的文件也会被正确升级。
+
+---
+
+## 3. 交互规格：左侧栏
+
+### 3.1 整体结构（自上而下）
+
+```
+┌─────────────────────────────────┐
+│ ◆ OpenBuddy            v0.2.0   │  品牌区
+│   本地 Agent 工作台              │
+├─────────────────────────────────┤
+│  ＋ 新建分组                     │  主行动按钮
+│  🔍 搜索任务…                    │  搜索（P1）
+├─────────────────────────────────┤
+│  置顶                       + ˅ │  分区头（可折叠、可右键）
+│   📌 会话标题 A                  │   任务行
+│   📌 📁 分组 X          3       │   分组行（在置顶区内同样可展开）
+│   （空时）拖到此处置顶            │   ← 空态提示
+├─────────────────────────────────┤
+│  最近                   筛选 ˅  │  未归组收件箱
+│   ● 会话标题 B          OMP      │
+│   ● 会话标题 C          DEMO     │
+│   （空时）暂无任务                │
+├─────────────────────────────────┤
+│  分组                    ⚙ ˅    │  分组区
+│   ⌄ 📁 openbuddy    4   ＋ …    │   分组行
+│      ● 会话标题 D       OMP      │
+│      ● 会话标题 E       DEMO     │
+│      显示更多                     │   ← 超出 N 条
+│   ⌄ 📁 quote_server 3   ＋ …    │
+│   （空时）分组已折叠提示          │
+├─────────────────────────────────┤
+│ ● 4 个内核就绪               ⚙  │  现有底部
+└─────────────────────────────────┘
+```
+
+**分区顺序**：`置顶` → `最近` → `分组`，与 WorkBuddy `pinnedRecentSpaces` 一致，且可拖动分区头调整顺序（P2）。
+
+### 3.2 分区头规格
+
+| 项 | 规格 |
+| --- | --- |
+| 高度 | 与现有 `sidebar-section-head` 一致（28px 量级） |
+| 内容 | 折叠箭头（hover 时显示，可点）+ 标题文字 + 右侧操作槽（hover 或分区折叠时显示） |
+| 标题 | `置顶` / `最近` / `分组`（12px / 600 字重） |
+| 计数 | 分区标题后显示计数，**折叠时也显示** |
+| 「最近」额外操作 | 筛选按钮（P2）；开关「隐藏其他分区的任务」（见 3.4） |
+| 「分组」额外操作 | `+ 新建分组`、`⚙ 分组排序`、`折叠所有 / 展开所有` |
+| 右键分区头 | 菜单：`新建分组` / `折叠所有分组` / `展开所有分组` / `分组排序` |
+| 空态 | 置顶区：`拖到此处置顶`（灰字、不可点）；最近区：`暂无任务`；分组区：`暂无任务` + `点击上方按钮开始新任务` |
+| 折叠动画 | 高度过渡 200ms，`prefers-reduced-motion` 下取消 |
+
+### 3.3 分组行规格
+
+一行三段：`折叠箭头 | 文件夹图标 + 名称 + 计数 | 操作区`。
+
+| 元素 | 规格 |
+| --- | --- |
+| 折叠箭头 | 14px，展开时朝下、折叠时朝右，`transition: transform .2s` |
+| 文件夹图标 | 16px，底色取 `projectColor(project.id)`（保留现有算法），图标白色 |
+| 名称 | 单行省略；`text-overflow: ellipsis`；hover 显示完整名 |
+| 计数 | 该分组下**全部未归档任务数**（不是可见条数），灰色小字，位于名称右侧 |
+| `+` 按钮 | 17px；点击 = 在该分组新建任务（进入草稿，展开该分组） |
+| `…` 按钮 | 16px；点击打开分组菜单 |
+| hover 态 | 整行背景 `--bg-hover`；`+` 与 `…` 由透明度 0 → 1 淡入（150ms） |
+| 当前分组 | 若当前打开的会话属于该分组，行保持选中背景 |
+| 拖拽把手 | 整行可拖；拖动时 `opacity: .4`、`transform: scale(.98)`；插入位置用 2px 高亮线（上/下） |
+
+### 3.4 分组菜单（`…`）
+
+严格复刻 WorkBuddy `spaceMenu` 三项 + OpenBuddy 已有能力，顺序与分组：
+
+| 顺序 | 菜单项 | 行为 |
+| --- | --- | --- |
+| 1 | `新建任务` | 同 `+` |
+| 2 | `编辑分组` | 打开分组编辑器（§4） |
+| 3 | `重命名` | 打开快速重命名弹窗（§4.3） |
+| 4 | `打开文件夹` | 在系统文件管理器中打开主要文件夹；目录不存在则 toast「文件夹不存在，可能已被重命名或删除」 |
+| 5 | `复制路径` | 复制主要文件夹路径（保留现有能力） |
+| — | 分隔线 | |
+| 6 | `置顶` / `取消置顶` | 切换 `pinned`，写入/清除 `pinOrder` |
+| 7 | `移动到分组` | 打开分组选择器，把**整个分组**？→ **不做**。WorkBuddy 分组不能互相嵌套，此处不提供 |
+| — | 分隔线 | |
+| 8 | `移除分组` | 见 §4.6 |
+
+> 「在 CodeBuddy 打开」是 WorkBuddy 独有能力（唤起自家 IDE），OpenBuddy 不做，用「打开文件夹」替代，避免死链。
+
+### 3.5 任务行规格
+
+保留现有结构（状态点/转圈 + 标题 + 内核短码 + 删除），补齐：
+
+| 元素 | 规格 |
+| --- | --- |
+| 状态点 | 空闲 = 内核 `accent` 色 6px 圆点；运行中 = 转圈图标 |
+| 标题 | 单行省略；未命名显示 `未命名` |
+| 内核短码 | `OMP / CC / OC / CX / DEMO`，12px，灰色，仅在非运行态显示 |
+| Worktree 标识 | 若该任务的 `cwd` 是 worktree（有 `sourceCwd`），标题后显示分支芯片 `workbuddy/xxx`，点击可复制分支名（见 §6） |
+| 置顶标识 | 置顶区内若有任务，行前显示 📌 |
+| 删除 | 悬停/选中显示；点击打开确认（Worktree 任务需额外确认，见 §6.6） |
+| 右键菜单 | `重命名` / `移动到分组` / `置顶` / `复制路径` / `复制 Worktree 分支名`（仅 worktree 任务）/ `打开工作目录` / `删除任务` |
+| 拖拽 | 可拖入任意分组（成为该分组任务）、拖到「最近」（取消归属）、拖到「置顶」（置顶） |
+| 悬停卡（P2） | 延迟 400ms 显示：`更新于 X` / `所属分组：Y` / 工作目录（worktree 任务显示 worktree 路径而非源目录） |
+
+### 3.6 排序规则（必须逐条对齐）
+
+**分组排序**（`groupSortMode`）
+
+```
+updatedAt 模式（默认）：
+  compare by lastActivityAt DESC
+  相等时 → id ASC（保证稳定）
+
+manual 模式：
+  两边 sortOrder 均非 null → sortOrder ASC，相等时回退 lastActivityAt DESC
+  一边为 null、一边非 null → null 的排后面
+```
+
+> 注意：`updatedAt` 用的**不是 `updatedAt` 字段，而是 `lastActivityAt`**（组内最新任务的活动时间）。WorkBuddy 明确如此（`compareActivity`）。OpenBuddy 需要为分组维护 `lastActivityAt`，不能复用 `project.updatedAt`（后者会被"改名"这类元数据操作刷新）。
+
+**任务排序**：`updatedAt` DESC，相等时 id ASC。
+
+**分区内任务与分组的混合顺序**：仅「置顶」区存在混合；顺序完全由 `pinOrder` 决定，与类型无关。
+
+**手动排序模式的切换体验**（WorkBuddy 有引导，必须复刻）
+
+- 用户尝试拖拽分组但当前是 `updatedAt` 模式时，**不执行拖拽**，弹出引导气泡：
+  - 标题：`想拖动分组调整顺序？`
+  - 描述：`当前按更新时间排序。切换为"手动排序"后，即可拖动分组调整顺序。`
+  - 操作：`切换为手动排序` / 关闭
+  - 同一用户只提示一次（按 `groupSortScope` 记忆）
+- 切到 `manual` 后，`分组排序` 菜单里选中项变为 `手动排序`，并显示说明 `保持自定义顺序，可拖拽调序`。
+
+**分组排序菜单**
+
+| 项 | 说明文案 |
+| --- | --- |
+| `更新时间排序` | `按组内任务最新更新时间自动排序，不支持拖拽调序` |
+| `手动排序` | `保持自定义顺序，可拖拽调序` |
+
+### 3.7 「最近」分区的语义（最容易做错的地方）
+
+WorkBuddy 的「最近」**不是**「全部任务」，而是「未归组的收件箱」。规则：
+
+```
+最近 = 所有满足以下条件的任务：
+        projectId === null
+        && pinned === false
+        && archivedAt === null
+```
+
+并且有一个默认**开启**的开关 `hideOtherSectionsInRecent`：
+
+- 开启（默认）：已加入分组的任务、已置顶的任务**不出现**在「最近」。
+- 关闭：所有任务都出现在「最近」，已归组/置顶的任务会**重复出现**在两个分区。
+- 开关文案：
+  - 名称：`隐藏其他分区的任务`
+  - 说明：`开启后，已加入分组的任务和置顶任务不再出现在「最近」中`
+
+**推论（必须在文档里写清，避免实现时扯皮）**：一条任务从「最近」拖进分组后，它会**从「最近」消失**，只在分组里出现。用户如果"找不到"某条任务，需要靠搜索或「关闭隐藏」找回。这是对齐 WorkBuddy 的既定行为，不做特殊处理。
+
+### 3.8 单元格展开（显示更多）
+
+- 分组默认显示前 **N** 条任务（默认 `N = 5`；WorkBuddy 的确切默认值未在 bundle 中直接读到，此处按侧栏 296px 宽度与单行 32px 的视觉密度取值，实施时以实机为准；决策点 C 已确认 N=5，见 §8）。
+- 超出时分组底部出现 `显示更多` 按钮：左缩进（与任务标题对齐）、12px、600 字重、灰色、hover 变深。
+- 点击一次增加 N 条；全部展开后按钮消失。
+- 「最近」分区同理，另有独立的 `更多置顶` / `收起置顶` 控制置顶区。
+- 分组头计数始终显示**总数**，与展开条数无关。
+
+---
+
+## 4. 交互规格：分组编辑器与重命名
+
+WorkBuddy 有**两个**改名入口，语义不同，必须都做。
+
+### 4.1 新建分组（完整编辑器）
+
+触发：侧栏顶部 `＋ 新建分组`、分组区 `+`、任务「移动到分组」→`保存到新分组`、以及空任务页的 `新建分组`。
+
+| 元素 | 规格 |
+| --- | --- |
+| 标题 | `新建分组` |
+| 说明文案 | `分组可用于整理你的任务列表，还可关联文件夹，让 WorkBuddy 参考已有资料，并将生成的产物文件保存到该文件夹` |
+| 名称字段 label | `分组名称` |
+| 名称占位符 | `输入分组名称` |
+| 名称校验 | 见 §4.4；超限即时阻断并 toast `分组名称超出字数上限`；重名行内提示 `已存在同名分组，请换一个` |
+| 文件夹区 label | `关联本地文件夹` |
+| 文件夹说明 | `WorkBuddy 可参考文件夹内已有资料，并将生成的产物文件优先保存到该文件夹内` |
+| 文件夹列表 | 每行：文件夹图标 + 名称 + （非主要时）`设为主要` + `移除`；主要项显示 `主要` 徽标；hover 显示完整路径 |
+| 添加文件夹 | 底部 `添加文件夹` 按钮，走系统目录选择器；已达 16 个时禁用并 tooltip `已达到 16 个文件夹上限` |
+| 主要文件夹提示 | tooltip `优先参考此文件夹，优先将生成的产物文件保存到此文件夹内` |
+| 校验 | 名称非空、不重名、至少 1 个文件夹 |
+| 底部 | `取消` / `创建` |
+| 创建成功后 | toast `分组已保存` 或 `已保存到分组「{name}」`；分组插到 `sortOrder` 末尾；自动展开 |
+
+**自动建目录**：WorkBuddy 新建分组时，若用户只给了名称（未选文件夹），会**在工作空间根目录下自动创建同名文件夹**，文案为 `为分组命名，本地将自动创建同名文件夹`。
+
+> OpenBuddy 的取舍：既然已有「必须至少 1 个文件夹」，建议**不提供**"仅名称自动建目录"路径，降低误建目录风险。若要对齐该路径，必须复用现有 `POST /api/projects` 里 `mkdirSync` 的行为，并在 UI 明确告知将创建的完整路径。
+
+### 4.2 编辑分组（复用编辑器）
+
+| 差异点 | 规格 |
+| --- | --- |
+| 标题 | `编辑分组` |
+| 副标题 | 无 |
+| 名称 | 预填当前名 |
+| 文件夹 | 预填当前列表，可增删、可改主要 |
+| 失效文件夹 | 路径不存在时该行加 `已失效` 徽标，tooltip `该关联文件夹已不存在（可能被删除、移动，或所在磁盘未挂载）；保存不会自动移除，可手动移除或重新选择` |
+| 保存失败 | toast `保存分组失败，请重试` |
+
+> **关键行为**：移除某个关联文件夹**不删除**该文件夹里的任务。任务仍留在分组内，只是它的 `cwd` 不再被绑定。WorkBuddy 行为一致（`spaces.setFolders` 只动绑定表）。
+
+### 4.3 快速重命名（侧栏入口）
+
+触发：分组菜单 → `重命名`。
+
+| 元素 | 规格 |
+| --- | --- |
+| 标题 | `重命名分组` |
+| 副标题 | `仅修改显示名称，不会改变实际文件夹路径` |
+| 占位符 | `请输入分组名称` |
+| Enter | 提交 |
+| Esc / 点遮罩 | 取消（保存中禁止） |
+| 校验 | 见 §4.5 |
+| 成功 | toast `分组已重命名` |
+| 失败 | toast `重命名失败` |
+
+### 4.4 名称校验（完整编辑器）
+
+```
+长度：宽度单位 len(s) = Σ (ch.code <= 0x7F ? 1 : 2)，要求 len <= 32
+      即：最多 32 个半角字符，或 16 个全角字符
+裁剪：超限时按宽度单位截断（不切断代理对/组合字符）
+去重：与同级其它分组比较，trim() 后 **区分大小写** 精确比较
+空：trim() 后为空 → 禁用提交，行内提示
+```
+
+### 4.5 名称校验（快速重命名）
+
+WorkBuddy 走的是另一套更严格的路径校验（因为它同时要能当文件夹名）：
+
+```
+空：`分组名称不能为空`
+非法字符：/[\\/:*?"<>|]/ → `名称不能包含 \ / : * ? " < > |`
+长度：> 255 → `名称不能超过 255 个字符`
+保留名：^(con|prn|aux|nul|com[1-9]|lpt[1-9])$ → `该名称为系统保留名，请换一个`
+重名：`同级分组不能重名`
+```
+
+> OpenBuddy 只有「显示名」概念（不落成真实目录），理论上不需要非法字符与保留名校验。但既然要**严格复刻**，建议两条入口共用这两套规则中的**并集**：宽度 ≤ 32 且不含非法字符。决策点 D 已确认采用此方案，见 §8。
+
+### 4.6 删除 / 移除分组（三层语义，必须区分）
+
+WorkBuddy 有三种删除，文案完全不同，混用会让用户误删数据：
+
+**A. 移除分组（默认路径）**
+
+> 说明：WorkBuddy 语言包中同时存在 `delete.space.*` 与 `delete.workspace.*` 两套文案，且前者的说明是「仅移除分组，任务保留」，后者是「任务将被同时删除」。这对应两代侧栏（新旧 UI 开关 `sidebar.mode.toggleToNext`）。**本文建议统一采用 `delete.space.*` 这一代语义**（保留任务），因为它更安全，也符合 WorkBuddy 当前主推的新侧栏。
+
+| 元素 | 规格 |
+| --- | --- |
+| 标题 | `移除分组` |
+| 确认按钮 | `确认移除`（危险色） |
+| 无任务时 | `确认后将从列表中移除该分组，请确认是否移除？` |
+| 有任务时 | `该分组下有 {count} 个任务。移除分组后这些任务将保留，可在「全部任务」中继续查看。` |
+| 可选勾选 | `同时删除该分组下的所有对话`（默认**不勾选**） |
+| 副作用 | 分组删除；任务 `projectId → null`，进入「最近」；本地文件**永不删除** |
+| 成功 | toast `移除成功` |
+| 失败 | toast `移除失败，请重试` |
+
+**B. 移除分组 + 删除对话（勾选后）**
+
+勾选后确认，等价于「移除分组」+「删除该分组下全部会话」，需二次确认文案体现数量。
+
+**C. 删除任务**
+
+| 元素 | 规格 |
+| --- | --- |
+| 标题 | `删除任务？` |
+| 内容 | `删除后，该任务将从你的所有设备中移除。`（本地单机版改为 `删除后，该任务及其全部消息记录将被移除。`） |
+| 运行中 | 标题 `删除任务？`，内容 `该任务正在执行中，删除将立即终止运行。`，按钮 `停止并删除` |
+| 成功 | toast `删除成功` |
+
+> OpenBuddy 现状：`DELETE /api/projects/:id` 无条件级联删除会话。**这是最危险的一处不对齐**，必须改。
+
+---
+
+## 5. 「移动到分组」选择器
+
+触发：任务右键 → `移动到分组`；任务拖到分区外。
+
+| 元素 | 规格 |
+| --- | --- |
+| 面板标题 | `分组` |
+| 列表项 | 每个分组一行：文件夹图标 + 名称 + 任务数；当前所属分组带勾选标记 |
+| 顶部固定项 | `不选择分组`（= 移出分组，进入「最近」） |
+| 底部固定项 | `保存到新分组` → 打开完整编辑器，创建后自动移入 |
+| 空列表 | `暂无分组` |
+| 成功 | toast `移动成功`；若是从「最近」移入，文案 `已添加至分组` |
+| 失败 | toast `移动失败，请重试`；不支持时 `当前环境不支持分组功能` |
+
+**移动副作用（必须明确）**
+
+1. 任务 `projectId` 变更。
+2. 若目标分组的主要文件夹存在且任务原 `cwd` 不在目标分组的文件夹集合内，**是否改写任务 `cwd`？**
+   - WorkBuddy：不改写。任务保留自己的 `cwd`，分组的文件夹集合只用于「新建任务时的默认目录」与「产物优先落盘目录」。
+   - OpenBuddy 对齐：**不改写**。任务的内核进程 `cwd` 保持原值。这一点必须在 UI 上通过悬停卡（`工作目录`）可见，否则用户会以为文件跑到了别处。
+3. 任务从「最近」消失（受 `hideOtherSectionsInRecent` 控制）。
+
+---
+
+## 6. Worktree：在分组里点 `+` 时可选独立工作区
+
+这是 WorkBuddy 里我觉得最值得抄的一个设计：**新建任务时顺手决定「这次改动要不要碰原目录」**。它把原本要预先做的 git 操作（建分支、建 worktree），降级成新建任务表单里的一个开关。
+
+### 6.1 核心逻辑（WorkBuddy 实测）
+
+用户点分组行右侧的 `+` → 输入框获得焦点 → 输入框工具栏上出现 **Worktree 芯片**。点开是分支选择器，选一个基线分支，开关打开。
+
+发送消息时，WorkBuddy 做这几件事（源码逻辑，`home.js` 的 `createTask`）：
+
+```
+if (是本地任务 && 选了 worktreeBaseBranch && 有 cwd) {
+  ① 显示遮罩：「正在创建独立工作区 / 代码和环境一起搬，大项目稍等一下...」，发送按钮禁用
+  ② createWorktree({ repoCwd: cwd, baseBranch })
+  ③ 成功 → 会话的 cwd 改为返回的 worktreePath，并记录 sourceCwd + taskBranch
+  ④ 失败 → toast「Worktree 创建失败，已回退为普通任务。」，用原 cwd 继续创建
+}
+```
+
+**第 ④ 步是关键**：worktree 创建失败**不阻断任务创建**，而是降级成普通任务并告知用户。这让开关可以放心默认打开——不会因为 git 状态异常就卡住整个流程。
+
+### 6.2 命名规则（可直接照抄）
+
+```js
+uid       = randomUUID().replace(/-/g,'').slice(0,8)        // 8 位十六进制
+slug      = baseBranch.replace(/^refs\/(heads|remotes)\//,'')
+                       .toLowerCase()
+                       .replace(/[^a-z0-9]+/g,'-')
+                       .replace(/^-+|-+$/g,'') || 'worktree'
+dirName   = `${slug}-${uid}`                                 // 例: main-05fbc2c2
+taskBranch= `workbuddy/${dirName}`                           // 例: workbuddy/main-05fbc2c2
+worktreePath = <worktreeRoot>/<仓库目录名>/<dirName>
+                   例: ~/WorkBuddy/Worktrees/openbuddy/main-05fbc2c2
+```
+
+- `worktreeRoot` 默认 `~/WorkBuddy/Worktrees`，与「默认工作空间存储路径」设置项联动。
+- 仓库目录名会做文件名安全化：`[<>:"/\\|?*\u0000-\u001F]` 替换为 `_`，空则用 `workspace`。
+- **工作目录命名固定为 `workbuddy/` 前缀**（`getWorktreeBaseBlockReason` 会屏蔽所有 `workbuddy/*` 分支，防止拿任务分支再建一层 worktree）。
+
+### 6.3 任务归属：worktree 任务仍在原分组（易错点）
+
+这是最容易实现错的地方。worktree 任务的实际 `cwd` 是 `.../Worktrees/xxx/main-abc123`，**不属于分组关联的任何文件夹**。如果按 `cwd` 匹配分组，任务会掉进「最近」。
+
+WorkBuddy 的做法是维护一张 **`worktreePath → sourceCwd` 的映射**（localStorage 键 `cb:worktree-source-map`），在归组时用**源目录**而不是 worktree 路径：
+
+```js
+// 前端归组用的不是真实 cwd，而是"归属 cwd"
+resolveOwnerCwd(cwd) => worktreeSourceMap[cwd]?.sourceCwd ?? cwd
+```
+
+实测数据确认这一层存在：
+
+```json
+{ "C:/Users/garen/.workbuddy/.../main-05fbc2c2": { "sourceCwd": "E:\\repo\\...", "taskBranch": "workbuddy/main-05fbc2c2" } }
+```
+
+**OpenBuddy 的对齐要求（比 WorkBuddy 更好一点）**：不要用 localStorage 存这层映射，而是把它落到会话数据本身（`session.worktree = { sourceCwd, taskBranch, baseBranch }`），因为：
+
+1. localStorage 清缓存就丢，任务会瞬间从分组掉进「最近」，是可见的 bug。
+2. 侧栏归组、悬停卡、删除确认、右侧工作台都要读它，放服务端才有单一事实来源。
+3. 跨设备/备份时不用单独迁移一份 localStorage。
+
+### 6.4 交互规格：Worktree 选择器
+
+触发：草稿态（点了 `+` 还没发消息）时，输入框工具栏的 Worktree 芯片。
+
+```
+┌──────────────────────────────────────────┐
+│  🔍 搜索分支…                        ✕  │
+├──────────────────────────────────────────┤
+│  ⟳ 拉取更新                               │
+├──────────────────────────────────────────┤
+│  本地分支                                 │
+│   ├ main                          ✓      │
+│   ├ feat/group-alignment                 │
+│   └ fix/abc                              │
+│  远程分支                                 │
+│   ├ origin/main                          │
+│   └ origin/dev                    ⓘ      │  ← 远程已丢失时显示 ⓘ
+├──────────────────────────────────────────┤
+│  Worktree                        ⋯       │
+│  ⑂ 本次使用 Worktree            [ 开关 ] │
+│     ⓘ 启用后，OpenBuddy 会基于所选分支为   │
+│       任务创建独立工作区，避免直接修改原   │
+│       工作目录中的文件。                  │
+└──────────────────────────────────────────┘
+```
+
+| 元素 | 规格 |
+| --- | --- |
+| 宽度锁定 | 打开期间锁定触发器宽度，避免弹出层撑宽导致跳动 |
+| 搜索 | 输入即过滤（本地/远程分支都过滤），命中关键词高亮 |
+| 分支行 | 分支图标 + 名称；`workbuddy/*`（任务分支保留名）与已被其它 worktree 占用的分支会被 `getWorktreeBaseBlockReason` **过滤掉**，不出现在可选列表里 |
+| 当前分支 | 右侧打勾 |
+| 远程同名歧义 | 本地与远程同名时，远程项显示完整 `origin/xxx` 以区分 |
+| 分组标题 | `本地分支` / `远程分支`；`noBranches` 为空时显示 `未找到分支` |
+| 虚拟滚动 | 行数 > 40 时启用虚拟滚动（行高 32，分组标题 24，间距 2） |
+| 拉取更新 | 触发 `fetchBranches`；成功 toast `分支列表已更新`，失败 toast `拉取分支失败，请重试。` |
+| 开关行 | `本次使用 Worktree` + ⓘ（tooltip `启用后，OpenBuddy 会基于所选分支为任务创建独立工作区，避免直接修改原工作目录中的文件。`） |
+| 非 git 仓库 | 开关禁用；提示 `初始化 Git 仓库以启用 Worktree` |
+| 上限 | 已达上限时开关禁用，tooltip `已达关联 Worktree 工作区上限，请先清理闲置 Worktree 后再使用。` |
+| 清理入口 | 分区头 `⋯` → `清理 Worktree`，副标显示 `{count}/{limit}` |
+
+### 6.5 数量上限与提醒
+
+| 常量 | 值 | 含义 |
+| --- | --- | --- |
+| `WORKTREE_CLEANUP_HINT` | **25** | 达到 25 个时弹一次提醒（每个仓库只弹一次，6s 自动消失） |
+| `WORKTREE_LIMIT` | **50** | 硬上限。达到后 worktree 开关禁用、发送受限 |
+
+提醒文案：`Worktree 任务工作区即将达到上限（{count}/{cleanupLimit}），可清理闲置任务，释放空间后再新建。`
+
+> OpenBuddy 首版建议：**只做硬上限 + 禁用开关**，暂不做 25 的软提醒与清理 UI（清理涉及大量 git 风险判断，见 §6.8）。但上限值照抄 50，并在设置里可改。
+
+### 6.6 删除 Worktree 任务（三层确认，必须区分）
+
+Worktree 任务的删除**不能**和普通任务共用一套文案，否则用户会误以为只是删记录，实际丢了未提交代码。
+
+| 层级 | 场景 | 标题 | 内容 | 主按钮 |
+| --- | --- | --- | --- | --- |
+| 普通任务 | 无 worktree | `删除任务？` | `删除后，该任务及其全部消息记录将被移除。` | `确认删除` |
+| **Worktree 任务** | 有 `sourceCwd` | `确认删除任务？` | `确认删除后，该任务将从列表中彻底移除，并清理关联的任务详情与执行记录。` | `确认` |
+| Worktree 任务 + 勾选清理 | 额外复选框 | — | 复选框：`同时删除 Worktree 分支和文件`（**默认不勾选**） | — |
+| 有未提交改动 | 勾选清理且 dirty | 额外红字警告：`删除 Worktree 会丢失未提交改动` | 明细：`Uncommitted +{stagedAdditions} -{stagedDeletions}，Unstaged +{unstagedAdditions} -{unstagedDeletions}，可取消删除后回到对话中处理。` | — |
+| 清理失败 | 记录已删、文件没删掉 | toast | `任务已删除，Worktree 分支和文件删除失败` | — |
+
+**语义要点**
+
+1. **默认不勾选清理** → 只删任务记录，worktree 目录和分支保留在磁盘上。这点非常重要：默认不销毁用户的代码。
+2. 勾选清理 → 先删会话，再 `deleteWorktree({ repoCwd: sourceCwd, worktreePath, taskBranch })`，即 `git worktree remove` + 删分支。
+3. 顺序是「**先删记录再删文件**」，失败时任务已不可见但文件还在，用 toast 告知。反过来的话任务会残留在列表里指向已删除的目录。
+4. 删除成功后清理 `worktree-source-map` 的对应条目。
+
+### 6.7 OpenBuddy 的落地形态（与当前代码的衔接）
+
+当前 OpenBuddy 的 `+` 只做一件事：`setDraft({ projectId, harnessId, model })`。改造后：
+
+```ts
+type Draft = {
+  projectId: string;
+  harnessId: string;
+  model: string;
+  worktree: {
+    enabled: boolean;
+    baseBranch: string | null;   // null = 跟随当前分支
+  };
+};
+```
+
+**关键设计取舍：不要一打开开关就去建 worktree。**
+
+WorkBuddy 是在**发送时**才建（因为失败要回退，且不想让用户取消草稿后留下垃圾目录）。OpenBuddy 的草稿本来就不落盘，更应该沿用这个时机：
+
+| 时机 | 动作 |
+| --- | --- |
+| 点 `+` | 只初始化草稿；并行探测 `isGit(主要文件夹)`，用于决定开关是否可用 |
+| 打开 Worktree 芯片 | 懒加载分支列表（`listLocalBranches`），不 fetch 远程 |
+| 用户点「拉取更新」 | 才 `fetchBranches` |
+| 首次发送 | 若 `worktree.enabled`：显示遮罩 → `POST /api/worktrees` → 成功则用返回的 `worktreePath` 作为创建会话的 `cwd` / 失败则 toast 回退 |
+| 取消草稿 | 什么都不用清理（还没建） |
+
+**右侧工作台的影响**：worktree 会话的「查看文件夹 / 查看变更 / 产物」都应以 `session.worktree.worktreePath` 为根，而不是分组的主要文件夹。现有 `workspace.js` 全部以 `project.path` 为根，需要改成「优先取会话的 `cwd`」。
+
+### 6.8 首版不做的部分（明确边界）
+
+WorkBuddy 的 worktree 子系统非常庞大（清理器就带了「未提交/未推送/浅克隆/graft/锁定/残留登记」六类风险判断）。首版只做**创建 + 删除 + 计数上限**，以下明确不做：
+
+| 不做 | 原因 |
+| --- | --- |
+| 批量清理向导（按天数/全部、强制删除、风险明细） | 涉及大量 git 边界判断，容易误删用户代码 |
+| 分支切换 + dirty 三选一（提交/暂存/丢弃） | 不是分组管理必需；且「提交到当前分支」是有副作用的写操作 |
+| 新建 worktree 的独立入口（`新建 Worktree`） | 目前只需「随任务创建」这一条路径 |
+| 远程分支丢失标记（`remoteMissing`）与虚拟滚动 | 分支数上百时才需要，首版分支少 |
+
+> 但**创建、删除、上限、命名规则、归属映射、失败回退**这六项必须完整对齐——它们才是这个特性的价值所在。
+
+---
+
+## 7. API 与事件（REST + SSE）
+
+对齐后需要的接口契约。`*` 为新增或语义变更。
+
+### 7.1 分组
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/state` | 返回 `projects`（含 `folders/pinned/pinOrder/sortOrder/lastActivityAt`）、`sessions`（含 `cwd/worktree/pinned/pinOrder/archivedAt`）、`settings.sidebar` |
+| `POST` | `/api/projects` * | body 支持 `folders?: {path, primary?}[]`；仅传 `path` 时等价于单文件夹（向后兼容）。仅第一个文件夹可自动创建 |
+| `PATCH` | `/api/projects/:id` * | body 支持 `name`、`folders`、`pinned`、`sortOrder` |
+| `DELETE` | `/api/projects/:id` * | body/query `deleteSessions`。**当前默认 `true`（级联删除）**，为阶段一第 5 项翻转前保持旧行为；`false` 时返回 `detachedSessionIds`，会话 `projectId → null` |
+| `POST` | `/api/projects/reorder` * | body `{ order: string[] }`（未列出的分组按原顺序依次排到末尾） |
+| `POST` | `/api/projects/:id/pin` * | body `{ pinned: boolean, beforeId?: string \| null }`，`beforeId` 为置顶区内目标位置 |
+| `GET` | `/api/projects/:id/validate` * | 返回每个关联文件夹是否存在，用于打开编辑器时标记「已失效」 |
+
+> 已实现：`GET /api/state`、`POST /api/projects`、`PATCH /api/projects/:id`、`DELETE /api/projects/:id`、`POST /api/projects/reorder`。
+> 未实现：`.../pin`（置顶暂走 `PATCH { pinned }`，`beforeId` 精确定位待混合置顶布局落地）、`.../validate`。
+
+### 7.2 会话
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/sessions` * | `projectId` 允许为 `null`（未归组新建），此时必须提供 `cwd` |
+| `PATCH` | `/api/sessions/:id` * | 增加 `projectId`（可设 `null` = 移出分组）、`title`、`pinned` |
+| `POST` | `/api/sessions/:id/pin` * | body `{ pinned: boolean, beforeId?: string \| null }` |
+| `POST` | `/api/sessions/reorder-pin` * | body `{ order: string[] }`，置顶区混合排序 |
+| `GET` | `/api/sessions?scope=recent\|project\|pinned` * | 分页查询，`limit ≤ 100` |
+
+### 7.3 Worktree
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/worktrees/git?cwd=` * | 探测 `{ isGit: boolean }`；用于决定 `+` 场景下开关是否可用 |
+| `GET` | `/api/worktrees/branches?cwd=` * | `{ branches: {type:'local'\|'remote', name, ref}[], currentBranch }`；过滤掉 `workbuddy/*` 与已被占用分支 |
+| `POST` | `/api/worktrees/branches/fetch?cwd=` * | `git fetch` 后返回同上结构 |
+| `GET` | `/api/worktrees/count?cwd=` * | `{ count, limit }`，用于上限判断 |
+| `POST` | `/api/worktrees` * | body `{ repoCwd, baseBranch }` → `{ worktreePath, taskBranch, baseBranch }`；失败返回 4xx 并附 `reason` |
+| `DELETE` | `/api/worktrees` * | body `{ repoCwd, worktreePath, taskBranch }`；`git worktree remove` + 删分支 |
+| `GET` | `/api/worktrees/status?path=` * | `{ hasUncommittedChanges, stagedAdditions, stagedDeletions, unstagedAdditions, unstagedDeletions }`；仅用于删除前警告 |
+
+**`createWorktree` 服务端契约（照抄 WorkBuddy 语义）**
+
+```js
+POST /api/worktrees
+{ repoCwd: "D:\\Repo\\openbuddy", baseBranch: "main" }
+
+// 200
+{ worktreePath: "C:/Users/x/WorkBuddy/Worktrees/openbuddy/main-05fbc2c2",
+  taskBranch:   "workbuddy/main-05fbc2c2",
+  baseBranch:   "main" }
+```
+
+实现要点：
+
+1. `mkdir -p` 目标父目录（失败直接抛，带 `stage: 'prepare-directory'`）。
+2. `git worktree add -b <taskBranch> <worktreePath> <baseBranch>`。
+3. **失败必须回滚**：`git worktree remove --force` + `rm -rf` 目标目录，避免留下半成品目录（WorkBuddy 明确做了这步）。
+4. 校验 `baseBranch` 是否可用（是否为 `workbuddy/*`、是否已被其它 worktree 占用）。
+5. 校验 `repoCwd` 必须是绝对路径，且是 git 仓库顶层。
+
+### 7.4 会话（worktree 字段）
+
+`Session` 增加：
+
+```ts
+interface SessionWorktree {
+  sourceCwd: string;     // 原分组主文件夹（归组依据，不随移动改变）
+  worktreePath: string;  // 实际工作目录（内核进程 cwd）
+  taskBranch: string;    // workbuddy/xxx
+  baseBranch: string;    // 基线分支
+}
+```
+
+- `session.cwd` 与 `session.worktree.worktreePath` 保持一致。
+- 归组判定优先用 `worktree.sourceCwd`，没有则用 `session.cwd`（见 §6.3）。
+- 这个字段**必须落服务端**，不能像 WorkBuddy 那样放 localStorage。
+
+### 7.5 设置
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `PATCH` | `/api/settings` * | 支持 `sidebar.groupSortMode`、`sidebar.hideOtherSectionsInRecent`、`sidebar.sectionOrder`、`worktreeRoot`、`worktreeLimit` |
+
+### 7.6 SSE 事件（新增）
+
+| 事件 | payload |
+| --- | --- |
+| `project:pin-changed` | `{ projectId, pinned, pinOrder }` |
+| `project:reordered` | `{ order: string[], mode }` |
+| `projects:folders-changed` | `{ projectId, folders, primaryFolder }` |
+| `session:moved` | `{ sessionId, fromProjectId, toProjectId }` |
+| `session:pin-changed` | `{ sessionId, pinned, pinOrder }` |
+| `session:worktree-created` | `{ sessionId, worktree }` |
+| `settings:sidebar-changed` | `{ sidebar }` |
+
+> 所有事件都必须**幂等**，与现有 `applyEvent` 的约定一致（重复到达不得产生重复行）。
+
+### 7.7 服务端校验（必须实现，不能只靠前端）
+
+| 规则 | 错误码 | 文案 |
+| --- | --- | --- |
+| 分组名宽度 > 32 | 400 | `分组名称超出字数上限` |
+| 分组重名 | 409 | `已存在同名分组，请换一个` |
+| 关联文件夹 > 16 | 400 | `已达到 16 个文件夹上限` |
+| 关联文件夹为 0 | 400 | `请至少关联 1 个文件夹` |
+| 同一分组内文件夹重复 | 409 | `该文件夹已关联到此分组` |
+| 同一路径已有其它分组作为主要文件夹 | 409 | `该文件夹已作为分组「{name}」存在`（保留现有去重语义） |
+| 置顶项不存在 / 已删除 | 404 | `操作项不存在` |
+| worktree：`repoCwd` 非绝对路径 | 400 | `[WorktreeTask] repoCwd must be an absolute path` |
+| worktree：非 git 仓库 | 400 | `初始化 Git 仓库以启用 Worktree` |
+| worktree：基线分支为 `workbuddy/*` | 400 | `无法准备 Worktree，请重新选择分支，或关闭 Worktree 后重试。` |
+| worktree：基线分支已被其它 worktree 占用 | 400 | 同上 |
+| worktree：已达上限 50 | 409 | `已达关联 Worktree 工作区上限，请先清理闲置 Worktree 后再使用。` |
+| worktree：目标目录已存在 | 409 | 同上（回滚后返回） |
+
+---
+
+## 8. 已确认的关键决策
+
+A、B、C、D 四项已于 2026-12-28 由产品确认，均采用推荐方案，作为实施的**既定前提**（不再讨论）。
+
+| 决策 | 结论 | 影响 |
+| --- | --- | --- |
+| **A** 分组文件夹 | **A1**：完整实现 `folders[]`（1~16）+ 主要文件夹 | 需要重构分组编辑器、名称/文件夹校验、失效检测、产物落盘优先级 |
+| **B** 置顶粒度 | **B1**：任务与分组**都可置顶**，置顶区为混合有序列表 | 需要跨类型拖拽、混合布局、独立 `pinOrder` |
+| **C** 分组默认条数 | **N = 5**，超出显示「显示更多」，每次 +5 | 做成常量 `GROUP_PREVIEW_SIZE` 便于调参 |
+| **D** 名称校验 | **D1**：宽度 ≤ 32 + 禁非法字符 `\ / : * ? " < >` 与竖线 | 与快速重命名的规则取并集，服务端同规则校验 |
+
+### 决策点 E：Worktree 与多重关联文件夹的交互（新增，已确认）
+
+分组支持 1~16 个关联文件夹后，「在哪个文件夹上建 worktree」成为必须回答的问题。
+
+| 方案 | 说明 | 结论 |
+| --- | --- | --- |
+| **E1** | 只用**主要文件夹**建 worktree；非 git 仓库或非主文件夹时禁用开关 | ✅ **采纳**。与 WorkBuddy 的 `C`（cwd）取值一致（`r.cwd` 来自 `primaryFolderPath`），语义最简单，用户不用再选一次目录 |
+| E2 | 允许多个文件夹各建一个 worktree（一次任务多个工作区） | 不做。WorkBuddy 也是单 worktree 单任务 |
+| E3 | 让用户在 worktree 弹层里先选文件夹再选分支 | 不做。多一层选择，收益低 |
+
+**补充约束（对齐 WorkBuddy 实测行为）**
+
+1. 开关可用条件：`isGit(主要文件夹)` 为真。非 git 仓库时开关置灰，tooltip `初始化 Git 仓库以启用 Worktree`。
+2. 任务移动分组时**不改写** worktree 路径；`sourceCwd`（原始主文件夹）保持不变，因此任务始终归属原分组（见 §6.3）。
+3. 若主要文件夹在所有关联文件夹中被移除，则该分组的 worktree 能力随之失效（沿用失效检测，见 §4.2）。
+
+---
+
+## 9. 实施计划
+
+### 阶段一：结构对齐（P0，必须）
+
+> 状态：第 1 项与第 3 项的**数据层**已完成（`server/schema.js`、`server/store.js`、`server/runs.js`、
+> `web/src/types.ts`、`web/src/events.ts`），并带 9 项迁移测试。第 2、4、5、6、7 项待做。
+
+1. ✅ 数据模型 v2 + 迁移 + 备份 + 幂等。
+2. ⬜ 三分区布局：置顶 / 最近 / 分组。（当前仅有临时「最近」区兜底，防止未归组任务隐形）
+3. ✅ 会话 `projectId` 可空；`PATCH /api/sessions/:id` 支持 `projectId`（含 `null`）。
+4. ⬜ 「移动到分组」选择器（含 `不选择分组` / `保存到新分组`）。
+5. ⬜ 移除分组语义改为**保留任务**（默认），提供「同时删除对话」勾选。
+   → 存储层已支持 `removeProject(id, {deleteSessions:false})` 与 `detachedSessionIds`；
+   **但 HTTP 默认值仍为 `true`**，必须等第 2 项（「最近」可见）落地后再翻转，否则任务会不可见。
+6. ⬜ 分组排序两模式 + `updatedAt` 模式改用 `lastActivityAt` + 手动排序切换引导。
+   → 存储层已有 `lastActivityAt` 与 `reorderProjects`。
+7. ⬜ 分组置顶（B1：含任务置顶与混合布局）。
+   → 存储层已有 `pinned` / `pinOrder`（分组与任务均有）。
+
+**验收**：新建分组 → 在分组内建任务 → 移到另一分组 → 移出分组（回到最近）→ 移除分组（任务仍在最近）→ 手动排序并重开应用后顺序保持。
+
+### 阶段二：编辑器与密度（P1）
+
+1. 分组完整编辑器（名称 + 关联文件夹 + 设为主要 + 移除 + 上限 16）。
+2. 快速重命名弹窗。
+3. 分组/最近分区「显示更多」与默认 N 条。
+4. 折叠所有 / 展开所有；分区头右键菜单。
+5. 关联文件夹失效检测与「已失效」徽标。
+6. 搜索任务。
+7. 拖拽（任务 ↔ 分组、分组调序、拖到置顶）。
+
+**验收**：给分组关联 2 个文件夹并设主要 → 重开应用后保持 → 删掉其中一个目录 → 打开编辑器看到「已失效」徽标且保存不自动移除。
+
+### 阶段三：Worktree（P0，独立可并行）
+
+Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「会话 cwd」），可以并行开发。
+
+1. 服务端 `worktree` 领域：`isGit` / `listLocalBranches` / `fetchBranches` / `createWorktree`（含失败回滚）/ `deleteWorktree` / `status` / `count`。
+2. 命名规则实现（§6.2），并在测试中固定断言。
+3. 会话 `worktree` 字段落库 + 归组改用 `sourceCwd`。
+4. 草稿态 Worktree 芯片：分支选择器、开关、非 git 禁用、上限禁用。
+5. 发送时创建 + 遮罩 + 失败回退。
+6. 删除 Worktree 任务的三层确认 + 未提交改动警告。
+7. 右侧工作台以 worktree 路径为根。
+
+**验收**：见 §10「Worktree」全部条目。
+
+### 阶段四：规模化能力（P2）
+
+筛选（状态/时间）、批量操作、归档与恢复、状态聚合小旗标、悬停卡、分区顺序拖拽、会话数量上限提示、worktree 批量清理向导。
+
+---
+
+## 10. 验收清单（逐条可测）
+
+### 结构
+- [ ] 空列表时三个分区都显示各自的空态文案，且「拖到此处置顶」不可点击。
+- [ ] 置顶、最近、分组三个分区顺序固定为 `置顶 → 最近 → 分组`。
+- [ ] 分组默认折叠状态为「展开」，折叠后计数仍显示。
+
+### 归属
+- [ ] 未归组任务只出现在「最近」，不出现在任何分组。
+- [ ] `hideOtherSectionsInRecent = true`（默认）时，归组任务不出现在「最近」。
+- [ ] 关闭该开关后，归组任务同时出现在分组与「最近」。
+- [ ] 移出分组的任务立刻出现在「最近」顶部（按 `updatedAt` 排序）。
+- [ ] 移除分组后，其任务全部进入「最近」，数量与移除前一致。
+
+### 排序
+- [ ] `updatedAt` 模式下，有任务更新的分组自动上浮。
+- [ ] 仅改分组名不会让分组上浮（验证用的是 `lastActivityAt` 而非 `updatedAt`）。
+- [ ] `manual` 模式下拖拽后刷新页面顺序不变。
+- [ ] 从 `updatedAt` 切到 `manual` 时，初始顺序沿用当前展示顺序（不跳变）。
+- [ ] 在 `updatedAt` 模式下尝试拖拽时弹出引导气泡且未真正移动。
+
+### 置顶
+- [ ] 置顶项出现在置顶区，且从原分区移除。
+- [ ] 置顶区可跨类型拖拽调序。
+- [ ] 取消置顶后回到原分区，位置按该分区排序规则重新计算。
+
+### 校验
+- [ ] 16 个汉字名称被拒（宽度 32，允许）；17 个汉字被拒。
+- [ ] 分组重名被拒（含前后空格差异应视为重名）。
+- [ ] 关联 17 个文件夹被拒，第 17 次点击「添加文件夹」按钮即为禁用态。
+- [ ] 移除最后 1 个关联文件夹后被拒（至少保留 1 个）。
+
+### 危险操作
+- [ ] 「移除分组」确认按钮为危险色，默认不勾选「同时删除对话」。
+- [ ] 未勾选时任务数不变、消息不丢。
+- [ ] 勾选时二次确认文案包含将被删除的会话数量。
+- [ ] 删除运行中的任务时，先停止内核进程再删除。
+
+### Worktree
+- [ ] 分组主要文件夹是 git 仓库时，点 `+` 后输入框工具栏出现 Worktree 芯片。
+- [ ] 主要文件夹不是 git 仓库时，开关禁用并提示「初始化 Git 仓库以启用 Worktree」。
+- [ ] 分支列表过滤掉了 `workbuddy/*` 与已被其它 worktree 占用的分支。
+- [ ] 打开开关并发送后，出现遮罩「正在创建独立工作区 / 代码和环境一起搬，大项目稍等一下...」，期间发送按钮禁用。
+- [ ] 目录名符合 `<slug>-<8位hex>`，分支名符合 `workbuddy/<dirName>`。
+- [ ] 创建成功后会话 cwd 指向 worktree 路径，源目录未被修改（`git status` 干净）。
+- [ ] **创建失败时任务仍被创建**，使用原目录，toast「Worktree 创建失败，已回退为普通任务。」。
+- [ ] 失败后磁盘上**没有**残留半成品目录与残留分支。
+- [ ] worktree 任务仍然显示在**原分组**下，而不是掉进「最近」。
+- [ ] 清空 localStorage 后重开应用，worktree 任务仍留在原分组（验证归属信息在服务端）。
+- [ ] 删除 worktree 任务时，标题为「确认删除任务？」，且「同时删除 Worktree 分支和文件」**默认不勾选**。
+- [ ] 不勾选时，任务消失但 worktree 目录与分支仍在磁盘上。
+- [ ] 勾选且有未提交改动时，出现红字「删除 Worktree 会丢失未提交改动」及增删行数明细。
+- [ ] 勾选且删除成功时，worktree 目录与 `workbuddy/*` 分支都被清理。
+- [ ] 清理失败时 toast「任务已删除，Worktree 分支和文件删除失败」，任务列表已不含该项。
+- [ ] 达到 50 个后，开关禁用并提示上限文案。
+- [ ] 右侧工作台（文件夹/变更/产物）在 worktree 会话中以 worktree 路径为根。
+
+### 兼容
+- [ ] v1 数据升级后，分组顺序与升级前视觉一致，且没有任务掉进「最近」。
+- [ ] 升级失败时保留 `openbuddy.json.v1-backup-*` 并以 v1 只读运行。
+- [ ] 右侧工作台（文件夹/变更/产物）在分组有多个文件夹时，仍以「主要文件夹」为根。
+
+---
+
+## 11. 明确不复刻的部分
+
+避免范围蔓延，以下 WorkBuddy 能力**不在本次对齐范围**：
+
+| 能力 | 原因 |
+| --- | --- |
+| 云端分组（`transport: cloud`） | OpenBuddy 是本地单机工具，无服务端 |
+| 资料库文件夹（`space_library_folders`） | 依赖云端资料库 |
+| 团队成员、项目（团队协作） | 与本地工作台定位冲突 |
+| 定时任务挂载到分组 | 无定时任务子系统 |
+| 助理 / Buddy 分组 | 无多助理概念 |
+| Claw 分组合并逻辑 | 无对应产品形态 |
+| 归档任务 | 优先级最低，可后续独立迭代 |
+| Worktree 批量清理向导、分支切换 dirty 三选一、独立「新建 Worktree」入口 | 见 §6.8，涉及大量 git 风险判断，首版只做创建/删除/上限 |
+
+---
+
+## 附录 A：WorkBuddy 原始 DDL（证据留存）
+
+```sql
+CREATE TABLE spaces (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    primary_folder_path TEXT,
+    create_folder_path TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER,
+    status TEXT NOT NULL DEFAULT 'active',
+    transport TEXT NOT NULL DEFAULT 'local',
+    conversation_origin TEXT,
+    deleted_at INTEGER NOT NULL DEFAULT -1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    source_kind TEXT,
+    last_activity_at INTEGER,
+    primary_library_node_id TEXT
+);
+
+CREATE TABLE space_folders (
+    space_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    type TEXT NOT NULL DEFAULT 'local',
+    display_name TEXT,
+    PRIMARY KEY (space_id, path)
+);
+
+CREATE TABLE space_library_folders (
+    space_id TEXT NOT NULL,
+    library_space_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'folder',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    name TEXT,
+    PRIMARY KEY (space_id, node_id)
+);
+
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    cwd TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    title TEXT,
+    custom_title TEXT,
+    status TEXT NOT NULL DEFAULT 'Pending',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_activity_at INTEGER,
+    deleted_at INTEGER,
+    is_playground INTEGER NOT NULL DEFAULT 0,
+    ...
+    project_id TEXT
+);
+
+CREATE TABLE workspaces (          -- 历史「工作目录」表，仅记录最后打开时间
+    path TEXT PRIMARY KEY,
+    last_opened_at INTEGER NOT NULL
+);
+```
+
+**表结构读出的三个关键事实**
+
+1. `spaces` 用 `deleted_at = -1` 表示未删除、软删用时间戳 → 分组是**软删除**，这支撑了「移除分组但保留任务」。
+2. `spaces.sort_order` **可为 NULL** → 对应 `manual` 排序里「null 排后面」的规则，说明排序是历史渐进演进的。
+3. `sessions` 只用 `cwd` + `project_id`，**没有分组外键约束** → 任务与分组是弱关联，允许 `project_id` 为空，这正是「最近」分区存在的前提。
+
+## 附录 B：文案清单（可直接落 i18n）
+
+| 键 | 中文 |
+| --- | --- |
+| `sidebar.section.pinned` | 置顶 |
+| `sidebar.section.recent` | 最近 |
+| `sidebar.section.groups` | 分组 |
+| `sidebar.section.newGroup` | 新建分组 |
+| `sidebar.section.collapseAll` | 折叠所有分组 |
+| `sidebar.section.expandAll` | 展开所有分组 |
+| `sidebar.section.pinnedEmptyHint` | 拖到此处置顶 |
+| `sidebar.section.noTask` | 暂无任务 |
+| `sidebar.section.noTaskHint` | 点击上方按钮开始新任务 |
+| `sidebar.section.showMore` | 显示更多 |
+| `sidebar.section.morePinned` | 更多置顶 |
+| `sidebar.section.lessPinned` | 收起置顶 |
+| `sidebar.section.searchPlaceholder` | 搜索任务 |
+| `sidebar.section.searchCount` | 搜索到 {count} 个任务 |
+| `sidebar.groupSort.title` | 分组排序 |
+| `sidebar.groupSort.byUpdatedAt` | 更新时间排序 |
+| `sidebar.groupSort.byUpdatedAtTip` | 按组内任务最新更新时间自动排序，不支持拖拽调序 |
+| `sidebar.groupSort.manual` | 手动排序 |
+| `sidebar.groupSort.manualTip` | 保持自定义顺序，可拖拽调序 |
+| `sidebar.groupSort.guideTitle` | 想拖动分组调整顺序？ |
+| `sidebar.groupSort.guideDesc` | 当前按更新时间排序。切换为"手动排序"后，即可拖动分组调整顺序。 |
+| `sidebar.recent.hideOther` | 隐藏其他分区的任务 |
+| `sidebar.recent.hideOtherTip` | 开启后，已加入分组的任务和置顶任务不再出现在「最近」中 |
+| `group.menu.newTask` | 新建任务 |
+| `group.menu.edit` | 编辑分组 |
+| `group.menu.rename` | 重命名 |
+| `group.menu.openFolder` | 打开文件夹 |
+| `group.menu.copyPath` | 复制路径 |
+| `group.menu.pin` | 置顶 |
+| `group.menu.unpin` | 取消置顶 |
+| `group.menu.remove` | 移除分组 |
+| `group.editor.createTitle` | 新建分组 |
+| `group.editor.editTitle` | 编辑分组 |
+| `group.editor.desc` | 分组可用于整理你的任务列表，还可关联文件夹，让 OpenBuddy 参考已有资料，并将生成的产物文件保存到该文件夹 |
+| `group.editor.nameLabel` | 分组名称 |
+| `group.editor.namePlaceholder` | 输入分组名称 |
+| `group.editor.nameDuplicate` | 已存在同名分组，请换一个 |
+| `group.editor.nameTooLong` | 分组名称超出字数上限 |
+| `group.editor.foldersLabel` | 关联本地文件夹 |
+| `group.editor.foldersHint` | OpenBuddy 可参考文件夹内已有资料，并将生成的产物文件优先保存到该文件夹内 |
+| `group.editor.addFolder` | 添加文件夹 |
+| `group.editor.setPrimary` | 设为主要 |
+| `group.editor.setPrimaryHint` | 优先参考此文件夹，优先将生成的产物文件保存到此文件夹内 |
+| `group.editor.removeFolder` | 移除 |
+| `group.editor.primaryBadge` | 主要 |
+| `group.editor.limitReached` | 已达到 {max} 个文件夹上限 |
+| `group.editor.invalidBadge` | 已失效 |
+| `group.editor.invalidHint` | 该关联文件夹已不存在（可能被删除、移动，或所在磁盘未挂载）；保存不会自动移除，可手动移除或重新选择 |
+| `group.editor.createFailed` | 创建分组失败，请重试 |
+| `group.editor.updateFailed` | 保存分组失败，请重试 |
+| `group.rename.title` | 重命名分组 |
+| `group.rename.subtitle` | 仅修改显示名称，不会改变实际文件夹路径 |
+| `group.rename.empty` | 分组名称不能为空 |
+| `group.rename.illegalChars` | 名称不能包含 `\ / : * ? " < >` 与竖线 |
+| `group.rename.tooLong` | 名称不能超过 255 个字符 |
+| `group.rename.reservedName` | 该名称为系统保留名，请换一个 |
+| `group.rename.duplicate` | 同级分组不能重名 |
+| `group.rename.success` | 分组已重命名 |
+| `group.rename.failed` | 重命名失败 |
+| `group.keep.success` | 分组已保存 |
+| `group.keep.successNamed` | 已保存到分组「{name}」 |
+| `group.keep.failed` | 保存到分组失败，请重试 |
+| `group.remove.title` | 移除分组 |
+| `group.remove.confirm` | 确认移除 |
+| `group.remove.content` | 确认后将从列表中移除该分组，请确认是否移除？ |
+| `group.remove.contentWithTasks` | 该分组下有 {count} 个任务。移除分组后这些任务将保留，可在「最近」中继续查看。 |
+| `group.remove.deleteConversations` | 同时删除该分组下的所有对话 |
+| `group.remove.success` | 移除成功 |
+| `group.remove.failed` | 移除失败，请重试 |
+| `group.move.title` | 分组 |
+| `group.move.none` | 不选择分组 |
+| `group.move.createNew` | 保存到新分组 |
+| `group.move.empty` | 暂无分组 |
+| `group.move.success` | 移动成功 |
+| `group.move.added` | 已添加至分组 |
+| `group.move.failed` | 移动失败，请重试 |
+| `group.move.notSupported` | 当前环境不支持分组功能 |
+| `group.sort.failed` | 排序失败，请重试 |
+| `group.pin.failed` | 操作失败，请重试 |
+| `group.folderNotExist` | 文件夹不存在，可能已被重命名或删除 |
+
+### 附录 B.2 Worktree 文案
+
+| 键 | 中文 |
+| --- | --- |
+| `worktree.useForThisTask` | 本次使用 Worktree |
+| `worktree.enableHint` | 启用后，OpenBuddy 会基于所选分支为任务创建独立工作区，避免直接修改原工作目录中的文件。 |
+| `worktree.enableInfo` | 了解 Worktree 模式 |
+| `worktree.localBranches` | 本地分支 |
+| `worktree.remoteBranches` | 远程分支 |
+| `worktree.noBranches` | 未找到分支 |
+| `worktree.searchBranch` | 搜索分支 |
+| `worktree.fetchRefresh` | 拉取更新 |
+| `worktree.fetchSucceeded` | 分支列表已更新 |
+| `worktree.fetchFailed` | 拉取分支失败，请重试。 |
+| `worktree.remoteMissingHint` | 远程分支已丢失 |
+| `worktree.initGitHint` | 初始化 Git 仓库以启用 Worktree |
+| `worktree.creating.title` | 正在创建独立工作区 |
+| `worktree.creating.description` | 代码和环境一起搬，大项目稍等一下... |
+| `worktree.createFailed` | 无法准备 Worktree，请重新选择分支，或关闭 Worktree 后重试。 |
+| `worktree.createFailedFallback` | Worktree 创建失败，已回退为普通任务。 |
+| `worktree.countWarning` | Worktree 任务工作区即将达到上限（{count}/{cleanupLimit}），可清理闲置任务，释放空间后再新建。 |
+| `worktree.limit.sendDisabledTooltip` | 已达关联 Worktree 工作区上限，请先清理闲置 Worktree 后再使用。 |
+| `worktree.copyBranch` | 复制 Worktree 分支名 |
+| `worktree.delete.title` | 确认删除任务？ |
+| `worktree.delete.content` | 确认删除后，该任务将从列表中彻底移除，并清理关联的任务详情与执行记录。 |
+| `worktree.delete.confirm` | 确认 |
+| `worktree.delete.deleteFiles` | 同时删除 Worktree 分支和文件 |
+| `worktree.delete.dirtyWarningTitle` | 删除 Worktree 会丢失未提交改动 |
+| `worktree.delete.dirtyWarningSummary` | Uncommitted +{stagedAdditions} -{stagedDeletions}，Unstaged +{unstagedAdditions} -{unstagedDeletions}，可取消删除后回到对话中处理。 |
+| `worktree.delete.toastFailed` | 任务已删除，Worktree 分支和文件删除失败 |
+| `worktree.moreActions` | Worktree 操作 |
