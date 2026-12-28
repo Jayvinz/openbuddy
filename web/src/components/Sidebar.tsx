@@ -4,6 +4,7 @@ import {
   Copy,
   Folder,
   FolderInput,
+  Filter,
   FolderPlus,
   GitBranch,
   Loader2,
@@ -23,6 +24,8 @@ import { projectColor } from '../format';
 import { BrandMark } from './BrandMark';
 import { kernelShortLabel } from './Kernel';
 import { countGroupTasks, isVisibleTask, listPinned, listRecent, sortGroups, tasksOfGroup } from '../sidebar-sections';
+import { filterTasks, hasFilter, describeFilter, type TaskFilterState } from '../sidebar-filter';
+import { TaskFilterMenu } from './TaskFilterMenu';
 import { edgePosition, pinnedKey, type DragPayload, type DropContext, type DropTarget } from '../sidebar-drag';
 
 /** Groups show a bounded slice first; the rest sits behind "显示更多" (docs §3.8). */
@@ -45,6 +48,9 @@ interface SidebarProps {
   onNewSession: (projectId: string) => void;
   onNewProject: () => void;
   onOpenSearch: () => void;
+  /** Persisted in App so the filter survives re-renders and can be cleared elsewhere. */
+  filter: TaskFilterState;
+  onFilterChange: (next: TaskFilterState) => void;
   onOpenKernelManager: () => void;
   onRenameProject: (project: Project) => void;
   onEditProject: (project: Project) => void;
@@ -70,6 +76,8 @@ export function Sidebar({
   onNewSession,
   onNewProject,
   onOpenSearch,
+  filter,
+  onFilterChange,
   onOpenKernelManager,
   onRenameProject,
   onEditProject,
@@ -128,9 +136,15 @@ export function Sidebar({
     () => sortGroups(state.projects, sidebar.groupSortMode),
     [state.projects, sidebar.groupSortMode],
   );
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterAnchorRef = useRef<HTMLDivElement | null>(null);
   const sessionsById = useMemo(() => new Map(state.sessions.map((s) => [s.id, s])), [state.sessions]);
   const projectById = useMemo(() => new Map(state.projects.map((p) => [p.id, p])), [state.projects]);
-  const recentTasks = useMemo(() => listRecent(state.sessions, sidebar), [state.sessions, sidebar]);
+  const filterActive = hasFilter(filter);
+  const recentTasks = useMemo(
+    () => filterTasks(listRecent(state.sessions, sidebar), filter),
+    [state.sessions, sidebar, filter],
+  );
   const pinnedEntries = useMemo(() => listPinned(state.projects, state.sessions), [state.projects, state.sessions]);
 
   const availableCount = state.harnesses.filter((h) => h.available).length;
@@ -306,8 +320,10 @@ export function Sidebar({
     // A pinned group is a single row in the pinned section (docs §3.1): its tasks stay listed in
     // the groups section, so expanding them here would show the same tasks twice.
     const isCollapsed = inPinned || Boolean(collapsedGroups[project.id]);
-    const tasks = tasksOfGroup(state.sessions, project.id);
-    const total = countGroupTasks(state.sessions, project.id);
+    // The count badge follows the filter too: showing "3" above one visible row reads as a bug.
+    const allTasks = tasksOfGroup(state.sessions, project.id);
+    const tasks = filterTasks(allTasks, filter);
+    const total = filterActive ? tasks.length : countGroupTasks(state.sessions, project.id);
     const hasDraft = draft?.projectId === project.id;
     const draftActive = hasDraft && activeSessionId === null;
     const expanded = Boolean(expandedPreview[project.id]);
@@ -481,6 +497,10 @@ export function Sidebar({
 
         {visible.map((session) => renderTaskRow(session))}
 
+        {filterActive && tasks.length === 0 ? (
+          <div className="project-empty-hint filter-empty">没有匹配的任务</div>
+        ) : null}
+
         {hiddenCount > 0 ? (
           <button
             type="button"
@@ -500,7 +520,9 @@ export function Sidebar({
           </button>
         ) : null}
 
-        {tasks.length === 0 && !hasDraft ? (
+        {/* "No tasks yet" is a lie when the group merely has nothing matching the filter, so the
+            filter state suppresses it in favour of 「没有匹配的任务」 above. */}
+        {tasks.length === 0 && !hasDraft && !filterActive ? (
           <button type="button" className="project-empty-hint" onClick={() => handlePlus(project.id)}>
             <Plus size={13} /> 还没有任务，点击 + 开始
           </button>
@@ -790,7 +812,13 @@ export function Sidebar({
     if (key === 'recent') {
       const zoneActive = dropTarget?.type === 'section' && dropTarget.section === 'recent';
       if (recentTasks.length === 0) {
-        return <div className={`section-empty ${zoneActive ? 'drop-zone' : ''}`}>{SECTION_META.recent.emptyHint}</div>;
+        return (
+          <div className={`section-empty ${zoneActive ? 'drop-zone' : ''}`}>
+            {/* An empty section because of the filter must say so; otherwise it looks like the
+                tasks were deleted. */}
+            {filterActive ? '没有匹配的任务' : SECTION_META.recent.emptyHint}
+          </div>
+        );
       }
       return (
         <div className={`section-body ${zoneActive ? 'drop-zone' : ''}`}>
@@ -837,11 +865,34 @@ export function Sidebar({
         <span>新建分组</span>
       </button>
 
-      <button type="button" className="sidebar-search-btn" onClick={onOpenSearch}>
-        <Search size={15} strokeWidth={2.2} />
-        <span>搜索任务</span>
-        <kbd className="sidebar-search-kbd">Ctrl K</kbd>
-      </button>
+      <div className="sidebar-tools">
+        <button type="button" className="sidebar-search-btn" onClick={onOpenSearch}>
+          <Search size={15} strokeWidth={2.2} />
+          <span>搜索任务</span>
+          <kbd className="sidebar-search-kbd">Ctrl K</kbd>
+        </button>
+        <div className="sidebar-filter-anchor" ref={filterAnchorRef}>
+          <button
+            type="button"
+            className={`sidebar-filter-btn ${filterActive ? 'is-active' : ''} ${filterOpen ? 'is-open' : ''}`}
+            onClick={(event) => {
+              // Stop the outside-click listener from treating this very click as "outside".
+              event.stopPropagation();
+              setFilterOpen((open) => !open);
+            }}
+            title={filterActive ? `筛选：${describeFilter(filter)}` : '筛选任务'}
+            aria-label="筛选任务"
+            aria-haspopup="menu"
+            aria-expanded={filterOpen}
+          >
+            <Filter size={15} strokeWidth={2.2} />
+            {filterActive ? <span className="sidebar-filter-dot" aria-hidden="true" /> : null}
+          </button>
+          {filterOpen ? (
+            <TaskFilterMenu filter={filter} onChange={onFilterChange} onClose={() => setFilterOpen(false)} />
+          ) : null}
+        </div>
+      </div>
 
       <div className="sidebar-scroll">
         {sidebar.sectionOrder.map((key) => (

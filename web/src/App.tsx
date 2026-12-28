@@ -13,6 +13,7 @@ import {
   worktreeDirtyDetail,
   worktreeDirtyWarning,
 } from './worktree-rules';
+import { EMPTY_FILTER, type TaskFilterState } from './sidebar-filter';
 import { BrandMark } from './components/BrandMark';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal } from './components/Modals';
@@ -121,6 +122,8 @@ export default function App() {
   const [sortGuideOpen, setSortGuideOpen] = useState(false);
   /** Task search dialog (`Ctrl+K`, or the sidebar search button). */
   const [searchOpen, setSearchOpen] = useState(false);
+  /** Status/date filter (docs §3.10); lives here so it survives sidebar re-renders. */
+  const [taskFilter, setTaskFilter] = useState<TaskFilterState>(EMPTY_FILTER);
   /** Draft-time Worktree probe result for the group's primary folder (docs §6.4). */
   const [worktreeProbe, setWorktreeProbe] = useState<{
     cwd: string;
@@ -1065,6 +1068,8 @@ export default function App() {
         onNewSession={handleNewSession}
         onNewProject={() => setNewProjectOpen(true)}
         onOpenSearch={() => setSearchOpen(true)}
+        filter={taskFilter}
+        onFilterChange={setTaskFilter}
         onOpenKernelManager={() => setKernelManagerOpen(true)}
         onRenameProject={(project) => setRenameProject(project)}
         onEditProject={(project) => setGroupEditor({ project })}

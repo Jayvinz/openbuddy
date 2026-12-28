@@ -30,6 +30,7 @@ function mergeMeta(session: Session, meta?: SessionMeta | null): Session {
     // `projectId` may legitimately become null (moved out of a group), so only an absent
     // field means "unchanged" — `??` would swallow the null.
     projectId: meta.projectId === undefined ? session.projectId : meta.projectId,
+    status: meta.status ?? session.status,
     harnessId: meta.harnessId ?? session.harnessId,
     model: meta.model === undefined ? session.model : meta.model,
     needsContext: meta.needsContext === undefined ? session.needsContext : meta.needsContext,

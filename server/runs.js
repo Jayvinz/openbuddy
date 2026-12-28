@@ -145,6 +145,8 @@ export class RunManager {
       persistTimer: null,
     };
     this.active.set(sessionId, active);
+    // Status drives the sidebar filter (docs §3.10), so it flips as soon as the turn starts.
+    this.store.setSessionStatus(sessionId, 'working');
     this.store.persist();
 
     this.bus.emit('run:start', {
@@ -318,6 +320,17 @@ export class RunManager {
         if (!aborted && !tool.output) tool.output = '工具未返回结果（运行已中断）';
         this.bus.emit('tool:end', { sessionId, messageId, toolId: tool.id, tool: structuredClone(tool) });
       }
+
+      // A stopped run is not a failure the user needs to triage, but it is also not complete;
+      // WorkBuddy's filter has no "stopped" bucket, so it settles on `failed` like any other
+      // interrupted run rather than silently counting as finished.
+      const settled =
+        assistantMessage.status === 'error'
+          ? 'failed'
+          : assistantMessage.status === 'stopped'
+            ? 'failed'
+            : 'completed';
+      this.store.setSessionStatus(sessionId, settled);
 
       session.updatedAt = nowIso();
       this.store.touchProjectActivity(session.projectId, session.updatedAt);

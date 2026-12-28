@@ -29,6 +29,26 @@ export const DEFAULT_WORKTREE_LIMIT = 50;
 export const MIN_WORKTREE_LIMIT = 1;
 export const MAX_WORKTREE_LIMIT = 200;
 
+/**
+ * Session lifecycle status (docs §3.10). This is the data source for the status filter, so the
+ * values must stay aligned with the filter's buckets in `web/src/sidebar-filter.ts`.
+ *
+ * `planning` is its own value *and* belongs to the "working" family, mirroring WorkBuddy's
+ * `statusFilterBuckets` (which returns {status} ∪ workingFamily).
+ */
+export const SESSION_STATUSES = ['pending', 'working', 'planning', 'completed', 'failed'];
+
+/** Statuses that also count as "in progress" for filtering. */
+export const WORKING_FAMILY = ['working', 'planning', 'running', 'connecting'];
+
+export function normalizeSessionStatus(raw) {
+  const value = String(raw ?? '').trim().toLowerCase();
+  // A kernel that died or errored reads as "failed" to the user; it should not be its own bucket.
+  if (value === 'terminated' || value === 'error' || value === 'stopped') return 'failed';
+  if (value === 'running' || value === 'connecting') return 'working';
+  return SESSION_STATUSES.includes(value) ? value : 'pending';
+}
+
 export const DEFAULT_SIDEBAR = () => ({
   groupSortMode: 'updatedAt',
   hideOtherSectionsInRecent: true,
@@ -296,6 +316,7 @@ export function migrateStateToV2(parsed) {
         messages: [],
         ...session,
         projectId,
+        status: normalizeSessionStatus(session.status),
         // A worktree task always runs in its own checkout, even if `cwd` was edited by hand.
         cwd: worktree?.worktreePath || session.cwd || fallbackCwd || null,
         worktree,

@@ -5708,7 +5708,9 @@ body.rp-resizing {
    Sidebar task search (Ctrl+K) — docs §3.1 gap #15
    ========================================================================== */
 .sidebar-search-btn {
-  margin: 0 14px 8px;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
   height: 34px;
   border-radius: 10px;
   border: 1px solid var(--line-strong);
@@ -6365,4 +6367,171 @@ body.rp-resizing {
   font-size: 11px;
   line-height: 1.55;
   color: #8c3a32;
+}
+
+/* ==========================================================================
+   Task filter (docs §3.10)
+   Funnel button beside the search entry, and its status/date popover.
+   ========================================================================== */
+
+.sidebar-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 14px 8px;
+}
+
+.sidebar-filter-anchor {
+  position: relative;
+  flex: none;
+}
+
+.sidebar-filter-btn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.sidebar-filter-btn:hover {
+  background: var(--surface-muted);
+  border-color: var(--ink-4);
+  color: var(--ink-2);
+}
+
+.sidebar-filter-btn.is-active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.sidebar-filter-btn.is-open {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+.sidebar-filter-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+.task-filter-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 80;
+  width: 208px;
+  padding: 8px;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: #fff;
+  box-shadow: var(--shadow-pop);
+  font-family: var(--font-sans);
+}
+
+.task-filter-menu__section-title {
+  padding: 4px 8px 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--ink-4);
+}
+
+.task-filter-menu__options {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.task-filter-menu__option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 29px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.task-filter-menu__option:hover {
+  background: var(--surface-muted);
+}
+
+.task-filter-menu__option.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.task-filter-menu__option-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-filter-menu__option-check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+}
+
+.task-filter-menu__divider {
+  height: 1px;
+  margin: 7px 4px;
+  background: var(--line);
+}
+
+.task-filter-menu__reset {
+  width: 100%;
+  height: 29px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-3);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  padding: 0 8px;
+}
+
+.task-filter-menu__reset:hover:not(:disabled) {
+  background: var(--surface-muted);
+  color: var(--ink-2);
+}
+
+.task-filter-menu__reset.is-disabled,
+.task-filter-menu__reset:disabled {
+  color: var(--ink-4);
+  cursor: default;
+  opacity: 0.65;
+}
+
+.project-empty-hint.filter-empty {
+  color: var(--ink-4);
+  font-style: italic;
 }

@@ -45,6 +45,9 @@ export interface ProjectFolder {
   displayName: string | null;
 }
 
+/** Lifecycle status of a task (docs §3.10); the status filter reads this. */
+export type SessionStatus = 'pending' | 'working' | 'planning' | 'completed' | 'failed';
+
 export type GroupSortMode = 'updatedAt' | 'manual';
 export type SectionKey = 'pinned' | 'recent' | 'groups';
 
@@ -90,6 +93,7 @@ export interface Session {
   /** `null` means ungrouped: the task lives in the "recent" section. */
   projectId: string | null;
   title: string;
+  status: SessionStatus;
   harnessId: string;
   model: string | null;
   handle?: string | null;
@@ -109,6 +113,7 @@ export interface SessionMeta {
   id: string;
   projectId: string | null;
   title: string;
+  status: SessionStatus;
   harnessId: string;
   model: string | null;
   needsContext: boolean;

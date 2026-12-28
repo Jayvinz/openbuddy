@@ -9,6 +9,7 @@ import {
   migrateStateToV2,
   normalizeFolders,
   normalizeSidebar,
+  normalizeSessionStatus,
   normalizeWorktreeInfo,
   normalizeWorktreeSettings,
   primaryFolderPath,
@@ -488,6 +489,8 @@ export class Store {
       handleConfirmed: false,
       needsContext: false,
       temporary: Boolean(temporary),
+      // Lifecycle status drives the status filter (docs §3.10); a fresh task has not run yet.
+      status: 'pending',
       // `worktreePath` is authoritative: the kernel must start inside the checkout.
       cwd: info?.worktreePath || cwd || (project ? primaryFolderPath(project) : null),
       worktree: info,
@@ -515,6 +518,7 @@ export class Store {
       title: session.title,
       harnessId: session.harnessId,
       model: session.model || null,
+      status: normalizeSessionStatus(session.status),
       needsContext: Boolean(session.needsContext),
       temporary: Boolean(session.temporary),
       cwd: session.cwd ?? null,
@@ -591,6 +595,19 @@ export class Store {
     this.state.sessions = this.state.sessions.filter((s) => s.id !== id);
     this.persist();
     return { sessionId: id, projectId: session.projectId ?? null };
+  }
+
+  /**
+   * Update the lifecycle status used by the status filter (docs §3.10).
+   * Returns the new value so callers can decide whether to publish a `session:updated` event.
+   */
+  setSessionStatus(id, status) {
+    const session = this.getSession(id);
+    if (!session) return null;
+    const next = normalizeSessionStatus(status);
+    if (normalizeSessionStatus(session.status) === next) return next;
+    session.status = next;
+    return next;
   }
 }
 
