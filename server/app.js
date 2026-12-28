@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Store } from './store.js';
-import { MAX_FOLDERS, primaryFolderPath } from './schema.js';
+import { MAX_FOLDERS, folderKey, primaryFolderPath } from './schema.js';
 import { RunManager } from './runs.js';
 import { HttpError, nowIso } from './util.js';
 import { getAdapter, pickDefaultHarness, probeAll } from './harnesses/index.js';
@@ -147,6 +147,15 @@ export async function createOpenBuddyServer({
     return path.resolve(resolvedWorkspaceRoot, input);
   }
 
+  /** True only for an existing directory; a permission error counts as "not usable". */
+  function isDirectory(target) {
+    try {
+      return fs.statSync(target).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
   function canonicalDir(raw, { create = false } = {}) {
     const resolved = resolveProjectPath(raw);
     const existed = fs.existsSync(resolved);
@@ -171,7 +180,14 @@ export async function createOpenBuddyServer({
   }
 
   /** Accept either a v1 `path` or a v2 `folders` array; return canonical folder records. */
-  function resolveFolders(body) {
+  /**
+   * Accept either a v1 `path` or a v2 `folders` array; return canonical folder records.
+   *
+   * `existingPaths` holds the folders this group already owns. Such a folder may have been
+   * deleted or unmounted since — the editor must still be able to save ("保存不会自动移除"), so it
+   * is preserved verbatim. A folder that is new *and* missing is a typo and gets rejected.
+   */
+  function resolveFolders(body, { existingPaths = new Set() } = {}) {
     const input = Array.isArray(body.folders)
       ? body.folders
       : body.path
@@ -187,8 +203,19 @@ export async function createOpenBuddyServer({
     let createdDirectory = false;
     input.forEach((entry, index) => {
       const rawPath = typeof entry === 'string' ? entry : entry?.path;
-      const { path: canonical, existed } = canonicalDir(rawPath, { create: index === 0 });
-      if (index === 0 && !existed) createdDirectory = true;
+      const resolved = resolveProjectPath(rawPath);
+      const known = existingPaths.has(folderKey(resolved));
+
+      let canonical;
+      if (known && !isDirectory(resolved)) {
+        // Keep the recorded path so the badge/"remove" affordance keeps working.
+        canonical = resolved;
+      } else {
+        const result = canonicalDir(rawPath, { create: index === 0 });
+        canonical = result.path;
+        if (index === 0 && !result.existed) createdDirectory = true;
+      }
+
       folders.push({
         path: canonical,
         primary: Boolean(typeof entry === 'object' && entry ? entry.primary : index === 0),
@@ -217,7 +244,11 @@ export async function createOpenBuddyServer({
       if (body.name !== undefined) patch.name = body.name;
       if (body.pinned !== undefined) patch.pinned = body.pinned;
       if (body.folders !== undefined || body.path !== undefined) {
-        patch.folders = resolveFolders(body).folders;
+        const current = store.getProject(req.params.id);
+        const existingPaths = new Set(
+          (current?.folders ?? []).map((folder) => folderKey(resolveProjectPath(folder.path))),
+        );
+        patch.folders = resolveFolders(body, { existingPaths }).folders;
       }
       const project = store.updateProject(req.params.id, patch);
       publish('project:updated', { project });
@@ -487,7 +518,7 @@ export async function createOpenBuddyServer({
   function projectRoot(project) {
     // Multi-folder groups are rooted at the primary folder for every workspace view.
     const root = primaryFolderPath(project);
-    if (!root || !fs.existsSync(root)) {
+    if (!root || !isDirectory(root)) {
       throw new HttpError(404, '分组的主要文件夹不存在或已被移动');
     }
     return root;
@@ -529,6 +560,23 @@ export async function createOpenBuddyServer({
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
       fs.createReadStream(info.abs).pipe(res);
+    }),
+  );
+
+  // Folder health for the group editor: a folder can disappear without the group changing, and
+  // the editor must be able to badge it as "已失效" instead of failing to save.
+  app.get(
+    '/api/projects/:id/validate',
+    asyncRoute(async (req, res) => {
+      const project = requireProject(req.params.id);
+      const folders = Array.isArray(project.folders) ? project.folders : [];
+      res.json({
+        folders: folders.map((folder) => ({
+          path: folder.path,
+          primary: Boolean(folder.primary),
+          exists: isDirectory(folder.path),
+        })),
+      });
     }),
   );
 

@@ -137,6 +137,12 @@ export const api = {
       method: 'POST',
     }),
 
+  /** Folder health for the group editor; a folder may vanish without the group changing. */
+  validateProjectFolders: (id: string) =>
+    request<{ folders: { path: string; primary: boolean; exists: boolean }[] }>(
+      `/api/projects/${encodeURIComponent(id)}/validate`,
+    ),
+
   getProjectTree: (id: string, dir = '') =>
     request<DirListing>(`/api/projects/${encodeURIComponent(id)}/tree?path=${encodeURIComponent(dir)}`),
 

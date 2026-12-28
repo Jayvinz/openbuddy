@@ -7,6 +7,8 @@ import type { AppState, Draft, GroupSortMode, PanelTab, PanelTabKind, Project, S
 import { BrandMark } from './components/BrandMark';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal } from './components/Modals';
+import { GroupEditorModal } from './components/GroupEditorModal';
+import { MoveToGroupModal } from './components/MoveToGroupModal';
 import { RightPanel } from './components/RightPanel';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
@@ -84,6 +86,12 @@ export default function App() {
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [kernelManagerOpen, setKernelManagerOpen] = useState(false);
   const [renameProject, setRenameProject] = useState<Project | null>(null);
+  /** The full group editor: `{ project: null }` means "create". */
+  const [groupEditor, setGroupEditor] = useState<{ project: Project | null } | null>(null);
+  /** Task whose "move to group" picker is open. */
+  const [moveSession, setMoveSession] = useState<Session | null>(null);
+  /** Set when the editor was opened from "save to new group": move the task on create. */
+  const [pendingMoveSessionId, setPendingMoveSessionId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [probing, setProbing] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -334,10 +342,63 @@ export default function App() {
     setState((prev) => (prev ? applyEvent(prev, { type: 'project:created', project: res.project }) : prev));
     setNewProjectOpen(false);
     setSidebarOpen(false);
-    pushToast(res.createdDirectory ? `已创建目录并添加项目「${res.project.name}」` : `已添加项目「${res.project.name}」`, 'success');
+    pushToast(res.createdDirectory ? `已创建目录并添加分组「${res.project.name}」` : `已添加分组「${res.project.name}」`, 'success');
     if (state) {
       setDraft({ projectId: res.project.id, harnessId: pickDefaultHarness(state), model: '' });
       setActiveSessionId(null);
+    }
+  };
+
+  /** Full editor, "create" path. Also used by "保存到新分组" so the task can move in at once. */
+  const handleCreateGroup = async (payload: { name: string; folders: { path: string; primary: boolean }[] }) => {
+    try {
+      const res = await api.createProject(payload);
+      setState((prev) => (prev ? applyEvent(prev, { type: 'project:created', project: res.project }) : prev));
+      setGroupEditor(null);
+
+      const moveId = pendingMoveSessionId;
+      setPendingMoveSessionId(null);
+      if (moveId) {
+        await moveTaskTo(moveId, res.project.id);
+        pushToast(`已保存到分组「${res.project.name}」`, 'success');
+      } else {
+        pushToast(`分组已保存`, 'success');
+      }
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+      throw error;
+    }
+  };
+
+  const handleSaveGroup = async (
+    projectId: string,
+    payload: { name: string; folders: { path: string; primary: boolean }[] },
+  ) => {
+    try {
+      const res = await api.updateProject(projectId, payload);
+      setState((prev) => (prev ? applyEvent(prev, { type: 'project:updated', project: res.project }) : prev));
+      setGroupEditor(null);
+      pushToast('分组已保存', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+      throw error;
+    }
+  };
+
+  /** Shared move path for the picker and "save to new group". Never touches the task's cwd. */
+  const moveTaskTo = async (sessionId: string, projectId: string | null) => {
+    const res = await api.updateSession(sessionId, { projectId });
+    setState((prev) => (prev ? applyEvent(prev, { type: 'session:updated', session: res.session }) : prev));
+    setMoveSession(null);
+    const target = projectId ? state?.projects.find((p) => p.id === projectId) : null;
+    pushToast(target ? `已移至分组「${target.name}」` : '已移出分组，任务在「最近」中', 'success');
+  };
+
+  const handleMoveSession = async (sessionId: string, projectId: string | null) => {
+    try {
+      await moveTaskTo(sessionId, projectId);
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
     }
   };
 
@@ -679,9 +740,11 @@ export default function App() {
         onNewProject={() => setNewProjectOpen(true)}
         onOpenKernelManager={() => setKernelManagerOpen(true)}
         onRenameProject={(project) => setRenameProject(project)}
+        onEditProject={(project) => setGroupEditor({ project })}
         onDeleteProject={requestDeleteProject}
         onCopyPath={(project) => void handleCopyPath(project)}
         onDeleteSession={requestDeleteSession}
+        onMoveSession={(session) => setMoveSession(session)}
         onTogglePinProject={(project) => void handleTogglePinProject(project)}
         onTogglePinSession={(session) => void handleTogglePinSession(session)}
         onSetGroupSortMode={(mode) => void handleSetGroupSortMode(mode)}
@@ -782,6 +845,31 @@ export default function App() {
         project={renameProject}
         onClose={() => setRenameProject(null)}
         onRename={handleRenameProject}
+      />
+      <GroupEditorModal
+        open={Boolean(groupEditor)}
+        project={groupEditor?.project ?? null}
+        projects={state?.projects ?? []}
+        workspaceRoot={state?.app.workspaceRoot ?? ''}
+        onClose={() => {
+          setGroupEditor(null);
+          setPendingMoveSessionId(null);
+        }}
+        onCreate={handleCreateGroup}
+        onSave={handleSaveGroup}
+        onValidate={async (id) => (await api.validateProjectFolders(id)).folders}
+      />
+      <MoveToGroupModal
+        open={Boolean(moveSession)}
+        session={moveSession}
+        projects={state?.projects ?? []}
+        sessions={state?.sessions ?? []}
+        onClose={() => setMoveSession(null)}
+        onMove={handleMoveSession}
+        onCreateNew={() => {
+          setPendingMoveSessionId(moveSession?.id ?? null);
+          setGroupEditor({ project: null });
+        }}
       />
       <ConfirmDialog
         open={Boolean(confirm)}

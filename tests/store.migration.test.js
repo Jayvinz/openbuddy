@@ -268,10 +268,11 @@ test('move a session between groups and out to "recent"', () => {
     const session = store.createSession({ projectId: a.id, harnessId: 'mock' });
     assert.equal(session.cwd, a.path);
 
-    // Moving follows the folder because cwd was still the old group's primary folder.
+    // Moving does NOT rewrite cwd (docs §5): the group's folders describe where new tasks run,
+    // so repointing an existing task would look like its files had moved.
     store.setSessionProject(session.id, b.id);
     assert.equal(store.getSession(session.id).projectId, b.id);
-    assert.equal(store.getSession(session.id).cwd, b.path);
+    assert.equal(store.getSession(session.id).cwd, a.path, 'cwd stays with the task');
 
     // A worktree task keeps its own cwd across a move.
     const wt = store.createSession({ projectId: b.id, harnessId: 'mock' });
@@ -288,7 +289,7 @@ test('move a session between groups and out to "recent"', () => {
     // Detaching keeps the folder so the task can still run from "recent".
     store.setSessionProject(session.id, null);
     assert.equal(store.getSession(session.id).projectId, null);
-    assert.equal(store.resolveSessionCwd(store.getSession(session.id)), b.path);
+    assert.equal(store.resolveSessionCwd(store.getSession(session.id)), a.path, 'still runs in its own folder');
 
     // Unknown target group is a 404, not a silent no-op.
     assert.throws(() => store.setSessionProject(session.id, 'prj_nope'), /目标分组不存在/);

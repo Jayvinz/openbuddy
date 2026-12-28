@@ -3,6 +3,7 @@ import {
   ChevronDown,
   Copy,
   Folder,
+  FolderInput,
   FolderPlus,
   Loader2,
   MessageSquarePlus,
@@ -42,9 +43,11 @@ interface SidebarProps {
   onNewProject: () => void;
   onOpenKernelManager: () => void;
   onRenameProject: (project: Project) => void;
+  onEditProject: (project: Project) => void;
   onDeleteProject: (project: Project) => void;
   onCopyPath: (project: Project) => void;
   onDeleteSession: (session: Session) => void;
+  onMoveSession: (session: Session) => void;
   onTogglePinProject: (project: Project) => void;
   onTogglePinSession: (session: Session) => void;
   onSetGroupSortMode: (mode: GroupSortMode) => void;
@@ -63,9 +66,11 @@ export function Sidebar({
   onNewProject,
   onOpenKernelManager,
   onRenameProject,
+  onEditProject,
   onDeleteProject,
   onCopyPath,
   onDeleteSession,
+  onMoveSession,
   onTogglePinProject,
   onTogglePinSession,
   onSetGroupSortMode,
@@ -141,7 +146,14 @@ export function Sidebar({
     const harness = state.harnesses.find((h) => h.id === session.harnessId);
     const active = activeSessionId === session.id;
     return (
-      <div key={session.id} className={`session-row ${active ? 'active' : ''} ${running ? 'is-running' : ''}`}>
+      <div
+        key={session.id}
+        className={`session-row ${active ? 'active' : ''} ${running ? 'is-running' : ''}`}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          onMoveSession(session);
+        }}
+      >
         <button type="button" className="session-main" onClick={() => onSelectSession(session.id)} title={session.title}>
           {running ? (
             <Loader2 size={13} className="session-spinner" />
@@ -150,6 +162,18 @@ export function Sidebar({
           )}
           <span className="session-title">{session.title}</span>
           {!running ? <span className="session-kernel">{kernelShortLabel(harness, session.harnessId)}</span> : null}
+        </button>
+        <button
+          type="button"
+          className="session-move"
+          onClick={(event) => {
+            event.stopPropagation();
+            onMoveSession(session);
+          }}
+          title="移动到分组"
+          aria-label={`移动任务 ${session.title} 到分组`}
+        >
+          <FolderInput size={12} />
         </button>
         <button
           type="button"
@@ -257,6 +281,16 @@ export function Sidebar({
                   }}
                 >
                   <Plus size={14} /> 新建任务
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuProject(null);
+                    onEditProject(project);
+                  }}
+                >
+                  <Settings2 size={14} /> 编辑分组
                 </button>
                 <button
                   type="button"

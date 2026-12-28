@@ -527,21 +527,17 @@ export class Store {
     return session;
   }
 
+  /**
+   * Move a task between groups (`null` detaches it into "recent").
+   *
+   * `cwd` is deliberately NOT rewritten (docs §5): the group's folder set only decides the default
+   * directory for *new* tasks and where artifacts prefer to land. Silently repointing a running
+   * task at another folder would make the user think their files moved.
+   */
   #moveSessionToProject(session, projectId) {
     const target = projectId ? this.getProject(projectId) : null;
     if (projectId && !target) throw new HttpError(404, '目标分组不存在');
-
-    const previousCwd = session.cwd;
-    const previousOwner = this.getProject(session.projectId);
     session.projectId = target ? target.id : null;
-
-    // Keep `cwd` honest: when it still pointed at the old group's primary folder, follow the
-    // move. A worktree path or a user-set cwd is never rewritten.
-    const wasBoundToPrevious =
-      !!previousOwner && !!previousCwd && folderKey(previousCwd) === folderKey(primaryFolderPath(previousOwner));
-    if (!session.worktree && (!previousCwd || wasBoundToPrevious)) {
-      session.cwd = target ? primaryFolderPath(target) : previousCwd;
-    }
   }
 
   setSessionPinned(id, pinned) {
