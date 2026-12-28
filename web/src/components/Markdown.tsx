@@ -30,7 +30,16 @@ function PreBlock({ children }: ComponentPropsWithoutRef<'pre'>) {
   );
 }
 
-export function Markdown({ children, className = '' }: { children: string; className?: string }) {
+export function Markdown({
+  children,
+  className = '',
+  resolveImage,
+}: {
+  children: string;
+  className?: string;
+  /** Optional hook for rewriting relative image sources (used by the project file preview). */
+  resolveImage?: (src: string) => string;
+}) {
   return (
     <div className={`markdown-body ${className}`}>
       <ReactMarkdown
@@ -39,6 +48,18 @@ export function Markdown({ children, className = '' }: { children: string; class
         components={{
           pre: PreBlock,
           a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer noopener" />,
+          ...(resolveImage
+            ? {
+                img: ({ node: _node, src, alt, ...props }) => (
+                  <img
+                    {...props}
+                    src={src ? resolveImage(String(src)) : undefined}
+                    alt={alt || ''}
+                    loading="lazy"
+                  />
+                ),
+              }
+            : {}),
         }}
       >
         {children}

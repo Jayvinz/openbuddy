@@ -78,7 +78,9 @@ export function Sidebar({
 
   const sessionsByProject = useMemo(() => {
     const map = new Map<string, Session[]>();
-    const sorted = [...state.sessions].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    const sorted = state.sessions
+      .filter((session) => !session.temporary)
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
     for (const session of sorted) {
       const list = map.get(session.projectId) || [];
       list.push(session);

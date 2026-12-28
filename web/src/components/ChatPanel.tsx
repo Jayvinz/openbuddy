@@ -33,6 +33,8 @@ interface ChatPanelProps {
   harnesses: Harness[];
   running: boolean;
   probing: boolean;
+  panelOpen: boolean;
+  onTogglePanel: () => void;
   onOpenSidebar: () => void;
   onConfigure: (patch: { harnessId?: string; model?: string }) => void;
   onSend: (content: string) => Promise<void>;
@@ -186,6 +188,8 @@ export function ChatPanel({
   harnesses,
   running,
   probing,
+  panelOpen,
+  onTogglePanel,
   onOpenSidebar,
   onConfigure,
   onSend,
@@ -274,11 +278,16 @@ export function ChatPanel({
 
   const placeholder = unavailable
     ? '当前内核不可用，请先切换内核'
-    : isDraft
-      ? `描述你想做的事，${harness?.name || '内核'} 会在「${project.name}」中执行…`
-      : running
-        ? 'OpenBuddy 正在执行，可点击右侧按钮停止…'
-        : `继续和 ${harness?.name || '内核'} 对话…`;
+    : running
+      ? 'OpenBuddy 正在执行，可点击右侧按钮停止…'
+      : '今天帮你做些什么？@ 添加上下文，/调用技能与指令';
+
+  // 模型选择器展示「当前生效模型」：优先用户覆盖，其次是当前内核最近一次回复实际使用的模型。
+  const lastAssistantModel = [...messages]
+    .reverse()
+    .find((message) => message.role === 'assistant' && message.model && (!message.harnessId || message.harnessId === harnessId))
+    ?.model;
+  const activeModel = model || lastAssistantModel || '';
 
   return (
     <main className="main-panel">
@@ -290,7 +299,8 @@ export function ChatPanel({
         isDraft={isDraft}
         running={running}
         needsContext={needsContext}
-        model={model}
+        panelOpen={panelOpen}
+        onTogglePanel={onTogglePanel}
         onOpenSidebar={onOpenSidebar}
         onConfigure={onConfigure}
       />
@@ -330,10 +340,12 @@ export function ChatPanel({
         running={running}
         disabled={unavailable}
         disabledReason={disabledReason}
-        harness={harness}
         placeholder={placeholder}
         inputRef={inputRef}
         projectPath={project.path}
+        activeModel={activeModel}
+        modelOverride={model}
+        onModelChange={(next) => onConfigure({ model: next })}
         autoFocus={isDraft}
       />
     </main>

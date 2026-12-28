@@ -55,6 +55,7 @@ export interface Session {
   model: string | null;
   handle?: string | null;
   needsContext: boolean;
+  temporary?: boolean;
   createdAt: string;
   updatedAt: string;
   messages: Message[];
@@ -67,6 +68,7 @@ export interface SessionMeta {
   harnessId: string;
   model: string | null;
   needsContext: boolean;
+  temporary?: boolean;
   createdAt: string;
   updatedAt: string;
   messageCount?: number;
@@ -132,4 +134,68 @@ export interface ServerEvent {
   type: string;
   ts?: string;
   [key: string]: unknown;
+}
+
+/* ---------- Right panel (workspace tabs) ---------- */
+export type FileKind = 'markdown' | 'image' | 'text' | 'binary' | 'dir';
+
+export interface DirEntry {
+  name: string;
+  path: string;
+  type: 'dir' | 'file';
+  kind: FileKind;
+  size: number;
+  mtimeMs: number;
+}
+
+export interface DirListing {
+  path: string;
+  entries: DirEntry[];
+}
+
+export interface ProjectFile {
+  path: string;
+  name: string;
+  kind: 'markdown' | 'image' | 'text' | 'binary';
+  size: number;
+  mtimeMs: number;
+  content: string | null;
+  truncated: boolean;
+  rawUrl?: string;
+}
+
+export interface ChangeFile {
+  path: string;
+  oldPath: string | null;
+  code: 'M' | 'A' | 'D' | 'R' | 'C' | 'U' | 'T';
+  raw: string;
+  label: string;
+  additions: number | null;
+  deletions: number | null;
+}
+
+export interface ChangeSet {
+  isRepo: boolean;
+  branch: string | null;
+  files: ChangeFile[];
+  error: string | null;
+}
+
+export interface Artifact {
+  path: string;
+  name: string;
+  kind: Exclude<FileKind, 'dir'>;
+  size: number;
+  mtimeMs: number;
+}
+
+export type PanelTabKind = 'new' | 'browser' | 'folder' | 'changes' | 'file' | 'scratch';
+
+export interface PanelTab {
+  id: string;
+  kind: PanelTabKind;
+  /** Browser URL, folder directory, or file path depending on kind. */
+  target?: string;
+  /** Backing session for temporary conversations. */
+  sessionId?: string;
 }

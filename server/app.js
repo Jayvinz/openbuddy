@@ -9,6 +9,13 @@ import { Store } from './store.js';
 import { RunManager } from './runs.js';
 import { HttpError, nowIso } from './util.js';
 import { getAdapter, pickDefaultHarness, probeAll } from './harnesses/index.js';
+import {
+  collectArtifacts,
+  gitChanges,
+  listDirectory,
+  readProjectFile,
+  statProjectFile,
+} from './workspace.js';
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const APP_VERSION = '0.1.0';
@@ -213,7 +220,13 @@ export async function createOpenBuddyServer({
       if (!pub.available) throw new HttpError(409, `内核 ${pub.name} 当前不可用：${pub.reason || '未通过检测'}`);
       const model = normalizeModel(body.model);
       const handle = adapter.createHandle ? adapter.createHandle() : null;
-      const session = store.createSession({ projectId: project.id, harnessId: chosen, model, handle });
+      const session = store.createSession({
+        projectId: project.id,
+        harnessId: chosen,
+        model,
+        handle,
+        temporary: Boolean(body.temporary),
+      });
       publish('session:created', { session });
       res.status(201).json({ session });
     }),
@@ -319,6 +332,81 @@ export async function createOpenBuddyServer({
       const settings = { defaultHarnessId: id };
       publish('settings:updated', { settings });
       res.json({ settings });
+    }),
+  );
+
+  // ---------- Right panel: project workspace views ----------
+  function requireProject(id) {
+    const project = store.getProject(id);
+    if (!project) throw new HttpError(404, '项目不存在');
+    return project;
+  }
+
+  function projectRoot(project) {
+    if (!project.path || !fs.existsSync(project.path)) {
+      throw new HttpError(404, '项目目录不存在或已被移动');
+    }
+    return project.path;
+  }
+
+  // Folder view: one directory level inside the project.
+  app.get(
+    '/api/projects/:id/tree',
+    asyncRoute(async (req, res) => {
+      const project = requireProject(req.params.id);
+      const listing = listDirectory(projectRoot(project), req.query.path || '');
+      res.json(listing);
+    }),
+  );
+
+  // File preview: text/markdown content or image metadata.
+  app.get(
+    '/api/projects/:id/file',
+    asyncRoute(async (req, res) => {
+      const project = requireProject(req.params.id);
+      const file = readProjectFile(projectRoot(project), req.query.path);
+      if (file.kind === 'image') {
+        file.rawUrl = `/api/projects/${encodeURIComponent(project.id)}/raw?path=${encodeURIComponent(file.path)}&v=${file.mtimeMs}`;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ file });
+    }),
+  );
+
+  // Raw image bytes for the preview tab (raster images + sandboxed SVG).
+  app.get(
+    '/api/projects/:id/raw',
+    asyncRoute(async (req, res) => {
+      const project = requireProject(req.params.id);
+      const info = statProjectFile(projectRoot(project), req.query.path);
+      if (!info.isImage) throw new HttpError(415, '该接口仅用于预览图片文件');
+      res.setHeader('Content-Type', info.mime);
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+      fs.createReadStream(info.abs).pipe(res);
+    }),
+  );
+
+  // Changes view: git status + numstat for the project folder.
+  app.get(
+    '/api/projects/:id/changes',
+    asyncRoute(async (req, res) => {
+      const project = requireProject(req.params.id);
+      res.json(await gitChanges(projectRoot(project)));
+    }),
+  );
+
+  // Artifacts for the new-tab page: session tool files + uncommitted workspace files.
+  app.get(
+    '/api/projects/:id/artifacts',
+    asyncRoute(async (req, res) => {
+      const project = requireProject(req.params.id);
+      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
+      let session = sessionId ? store.getSession(sessionId) : null;
+      if (session && session.projectId !== project.id) session = null;
+      const artifacts = await collectArtifacts(projectRoot(project), session);
+      res.json({ artifacts });
     }),
   );
 

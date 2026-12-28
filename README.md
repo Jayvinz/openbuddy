@@ -2,7 +2,7 @@
 
 **参考 WorkBuddy 的项目 / 会话工作台体验，但把「执行内核」做成可替换适配器的本地 Agent 工作台。**
 
-同一套左侧项目/会话列表与右侧对话主面板，可以驱动 **OMP**、**Claude Code**、**opencode**、**Codex**，以及内置的离线 **Demo 内核**；会话进行到一半也能切换内核并保留上下文。
+同一套左侧项目/会话列表、中间对话主面板与可收起的右侧工作台，可以驱动 **OMP**、**Claude Code**、**opencode**、**Codex**，以及内置的离线 **Demo 内核**；会话进行到一半也能切换内核并保留上下文。
 
 > 当前版本：`v0.1.0`（MVP）· 完整设计方案见 [`docs/DESIGN.md`](docs/DESIGN.md)
 
@@ -15,12 +15,22 @@
 - **内核实时探测**：真实执行 `--version` / `login status`，区分「未安装 / 未登录 / 拒绝访问 / 就绪」；不可用内核在界面中禁用并展示原因。
 - **会话中途切换内核**：转录保留、每条助手消息记录原内核；下一轮自动携带此前的有界对话摘要，顶栏有「上下文待迁移」提示。
 - **完整的流式体验**：思考过程（自动折叠）、工具调用卡片（参数 + 实时输出 + 展开详情）、Markdown/GFM 代码高亮与复制、错误卡片、手动停止、tokens / 费用 / 耗时。
+- **WorkBuddy 风格输入面板**：圆角输入卡片内置工具栏——`+` 插入 `@项目路径`、`允许完全访问` 权限说明、状态环、当前模型选择 / 覆盖、语音输入（浏览器支持时），以及空输入浅绿禁用、可取发高亮的圆形发送按钮。
+- **WorkBuddy 风格右侧工作台**：复刻会话页右侧标签页面板——新标签页（打开浏览器 / 查看文件夹 / 查看变更 / 新建临时对话 + **产物**列表）、文件夹浏览与只读预览（Markdown、代码、图片）、Git 变更列表、内置浏览器、临时对话；支持标签页新建 / 关闭 / 切换、拖动调宽、最大化分栏，顶栏按钮与 `Ctrl+Shift+B` 可随时打开或收起，移动端以全屏面板呈现。
 - **本地优先**：默认只监听 `127.0.0.1`，数据保存为 `data/openbuddy.json`；前端构建产物内置字体，不依赖外部 CDN。
 - **桌面 + 移动端响应式**：窄屏自动切换为抽屉式侧栏与单列内核卡片。
 
 | 新会话：选内核 | 内核切换浮层 | 内核管理 |
 | --- | --- | --- |
 | ![新会话](docs/screenshots/new-session.png) | ![内核切换](docs/screenshots/kernel-popover.png) | ![内核管理](docs/screenshots/kernel-manager.png) |
+
+| 右侧工作台：新标签页与产物 | 右侧工作台：文件预览 |
+| --- | --- |
+| ![右侧工作台](docs/screenshots/right-panel.png) | ![文件预览](docs/screenshots/right-panel-preview.png) |
+
+| 右侧工作台：变更列表 | 右侧工作台：临时对话 |
+| --- | --- |
+| ![变更列表](docs/screenshots/right-panel-changes.png) | ![临时对话](docs/screenshots/right-panel-scratch.png) |
 
 | 工具调用卡片 | 移动端新会话 |
 | --- | --- |
@@ -80,13 +90,14 @@ openbuddy/
 ├─ server/                 Node.js 本地服务（Express + SSE）
 │  ├─ app.js               REST / SSE / 静态资源组装
 │  ├─ runs.js              RunManager：并发保护、流式聚合、上下文迁移
-│  ├─ store.js             JSON 存储（原子写、节流落盘、损坏备份）
+│  ├─ store.js             JSON 存储（原子写、节流落盘、损坏备份；临时会话不持久化）
+│  ├─ workspace.js         右侧面板只读工作区接口：目录 / 文件 / 图片 / git 变更 / 产物
 │  └─ harnesses/           omp / claude / opencode / codex / mock 适配器与注册表
 ├─ web/                    React 18 + TypeScript + Vite 前端
 │  └─ src/
 │     ├─ App.tsx           全局状态、SSE 订阅、操作回调
 │     ├─ events.ts         SSE 事件纯函数归约（幂等）
-│     ├─ components/       Sidebar / ChatPanel / Topbar / MessageList / Composer / Modals …
+│     ├─ components/       Sidebar / ChatPanel / Topbar / MessageList / Composer / RightPanel / Modals …
 │     └─ styles.css        设计令牌与全部样式（含响应式）
 ├─ tests/                  node:test：解析器单测 + API/SSE 端到端测试
 ├─ docs/DESIGN.md          完整设计方案（架构、协议、数据模型、安全、路线图）
@@ -104,7 +115,7 @@ openbuddy/
 | `npm run dev` | 同时启动后端（4826）与 Vite 前端（5173） |
 | `npm run build` | `tsc --noEmit` 类型检查 + 构建 `web/dist` |
 | `npm start` | 以生产构建启动（单端口 4826，同时提供 API 与前端） |
-| `npm test` | 运行全部后端与解析器测试（9 项） |
+| `npm test` | 运行全部后端与解析器测试（10 项） |
 
 ## 如何接入新的内核
 
@@ -122,7 +133,7 @@ npm test
 ```
 
 - `tests/parsers.test.js`：OMP / opencode / Claude Code / Codex 四种事件流解析器、上下文迁移摘要、标题生成。
-- `tests/api.test.js`：启动真实 HTTP + SSE 服务，使用隔离的数据目录，覆盖项目创建、草稿等价流程（创建会话 → 发消息）、流式事件、内核切换与上下文迁移、并发保护、停止、持久化、级联删除等。
+- `tests/api.test.js`：启动真实 HTTP + SSE 服务，使用隔离的数据目录，覆盖项目创建、草稿等价流程（创建会话 → 发消息）、流式事件、内核切换与上下文迁移、并发保护、停止、持久化、级联删除；以及右侧面板接口——目录浏览、Markdown / 代码 / 图片 / 二进制预览、图片 raw 输出、路径越界防护、git 变更、产物集合、临时会话创建与重启清理。
 
 > 自动化测试使用 Mock 内核以保证确定性；真实 OMP 内核已在开发机上完成端到端人工联调（见设计文档 §11）。
 
@@ -133,11 +144,14 @@ npm test
 - 默认不鉴权、仅监听 `127.0.0.1`；不要把端口暴露到不可信网络。
 - 模型凭据完全由各 CLI 自己管理，OpenBuddy 不读取也不存储 API Key。
 - 移除项目只删除 OpenBuddy 中的记录，**不会删除本地文件**。
+- 右侧面板的所有文件接口都只允许**项目目录内的相对路径**（解析真实路径防止符号链接越界），图片 raw 接口只输出图片类型并带 `CSP sandbox`。
 
 ## 已知限制与路线图
 
-MVP 暂不包含：逐次工具审批 UI、附件/图片、Diff 查看器、文件树、手动重命名会话、深色模式、桌面壳。
+MVP 暂不包含：逐次工具审批 UI、附件/图片上传、行内 Diff 查看器、文件编辑、终端标签页、手动重命名会话、深色模式、桌面壳。
 P1 / P2 计划（权限策略与审批流、迁移摘要预览、ACP / 长驻协议适配器、插件式内核、桌面打包、远程鉴权等）见 [`docs/DESIGN.md` §12–§13](docs/DESIGN.md)。
+
+右侧工作台说明：文件夹与预览是**只读**的（`node_modules` 与 `.git` 不列出）；内置浏览器通过 `<iframe>` 嵌入页面，部分站点（如 GitHub、Bing）会拒绝被嵌入，可点击地址栏右侧「在新窗口打开」；临时对话是带 `temporary` 标记的会话，不出现在左侧列表，关闭标签页即删除，服务重启时也会自动清理。
 
 ## 参与贡献
 

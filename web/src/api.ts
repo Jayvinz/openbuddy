@@ -1,4 +1,14 @@
-import type { AppState, Harness, Project, Session, SessionMeta } from './types';
+import type {
+  AppState,
+  Artifact,
+  ChangeSet,
+  DirListing,
+  Harness,
+  Project,
+  ProjectFile,
+  Session,
+  SessionMeta,
+} from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -64,7 +74,7 @@ export const api = {
       method: 'DELETE',
     }),
 
-  createSession: (payload: { projectId: string; harnessId?: string; model?: string | null }) =>
+  createSession: (payload: { projectId: string; harnessId?: string; model?: string | null; temporary?: boolean }) =>
     request<{ session: Session }>('/api/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -91,6 +101,22 @@ export const api = {
     request<{ ok: true; runId: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, {
       method: 'POST',
     }),
+
+  getProjectTree: (id: string, dir = '') =>
+    request<DirListing>(`/api/projects/${encodeURIComponent(id)}/tree?path=${encodeURIComponent(dir)}`),
+
+  readProjectFile: (id: string, filePath: string) =>
+    request<{ file: ProjectFile }>(
+      `/api/projects/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}`,
+    ),
+
+  getProjectChanges: (id: string) =>
+    request<ChangeSet>(`/api/projects/${encodeURIComponent(id)}/changes`),
+
+  getProjectArtifacts: (id: string, sessionId?: string) =>
+    request<{ artifacts: Artifact[] }>(
+      `/api/projects/${encodeURIComponent(id)}/artifacts${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`,
+    ),
 
   updateSettings: (payload: { defaultHarnessId: string }) =>
     request<{ settings: { defaultHarnessId: string } }>('/api/settings', {

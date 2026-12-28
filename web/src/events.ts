@@ -17,6 +17,7 @@ function mergeMeta(session: Session, meta?: SessionMeta | null): Session {
     harnessId: meta.harnessId ?? session.harnessId,
     model: meta.model === undefined ? session.model : meta.model,
     needsContext: meta.needsContext === undefined ? session.needsContext : meta.needsContext,
+    temporary: meta.temporary === undefined ? session.temporary : meta.temporary,
     createdAt: meta.createdAt ?? session.createdAt,
     updatedAt: meta.updatedAt ?? session.updatedAt,
   };

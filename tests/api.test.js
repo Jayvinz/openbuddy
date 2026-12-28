@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { createOpenBuddyServer } from '../server/app.js';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuddy-test-'));
@@ -269,6 +270,166 @@ test('API + mock kernel: projects, sessions, SSE streaming, kernel switch, stop,
     } catch {
       /* ignore */
     }
+    await server.close().catch(() => {});
+  }
+});
+
+test('workspace panel APIs: tree, file preview, raw images, git changes, artifacts, temporary sessions', async () => {
+  const panelRoot = path.join(workspaceRoot, 'panel-project');
+  fs.mkdirSync(path.join(panelRoot, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(panelRoot, '.gitignore'), 'node_modules/\n', 'utf8');
+  fs.writeFileSync(path.join(panelRoot, 'README.md'), '# Panel Project\n\nHello **panel**.\n', 'utf8');
+  fs.writeFileSync(path.join(panelRoot, 'src', 'app.js'), 'export const answer = 42;\n', 'utf8');
+  fs.mkdirSync(path.join(panelRoot, 'node_modules', 'pkg'), { recursive: true });
+  fs.writeFileSync(path.join(panelRoot, 'node_modules', 'pkg', 'index.js'), 'module.exports = {};\n', 'utf8');
+
+  let gitReady = false;
+  try {
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+    execFileSync('git', ['init', '-q'], { cwd: panelRoot, env: gitEnv });
+    execFileSync('git', ['add', '--', '.gitignore', 'README.md', 'src/app.js'], { cwd: panelRoot, env: gitEnv });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: panelRoot, env: gitEnv });
+    gitReady = true;
+  } catch {
+    gitReady = false;
+  }
+  fs.writeFileSync(path.join(panelRoot, 'README.md'), '# Panel Project\n\nHello **panel** again.\n', 'utf8');
+  fs.writeFileSync(path.join(panelRoot, 'src', 'app.js'), 'export const answer = 43;\n', 'utf8');
+  fs.writeFileSync(path.join(panelRoot, 'blob.bin'), Buffer.from([0, 1, 2, 3, 0, 255]));
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=',
+    'base64',
+  );
+  fs.writeFileSync(path.join(panelRoot, 'pixel.png'), png);
+
+  const server = await boot();
+  const base = server.url;
+  try {
+    const created = await api(base, 'POST', '/api/projects', { name: 'Panel', path: panelRoot });
+    assert.equal(created.status, 201);
+    const project = created.data.project;
+
+    // ---- folder tree ----
+    const tree = await api(base, 'GET', `/api/projects/${project.id}/tree`);
+    assert.equal(tree.status, 200);
+    assert.equal(tree.data.path, '');
+    const names = tree.data.entries.map((e) => e.name);
+    assert.ok(names.includes('src'));
+    assert.ok(names.includes('README.md'));
+    assert.ok(!names.includes('node_modules'), 'noisy folders are hidden');
+    const dirsFirst = tree.data.entries.findIndex((e) => e.type === 'file');
+    assert.ok(tree.data.entries.slice(0, dirsFirst).every((e) => e.type === 'dir'));
+    const src = await api(base, 'GET', `/api/projects/${project.id}/tree?path=src`);
+    assert.equal(src.status, 200);
+    assert.deepEqual(src.data.entries.map((e) => e.path), ['src/app.js']);
+
+    // ---- file preview ----
+    const md = await api(base, 'GET', `/api/projects/${project.id}/file?path=README.md`);
+    assert.equal(md.status, 200);
+    assert.equal(md.data.file.kind, 'markdown');
+    assert.match(md.data.file.content, /Hello \*\*panel\*\*/);
+    const code = await api(base, 'GET', `/api/projects/${project.id}/file?path=src%2Fapp.js`);
+    assert.equal(code.data.file.kind, 'text');
+    assert.match(code.data.file.content, /answer = 43/);
+    const binary = await api(base, 'GET', `/api/projects/${project.id}/file?path=blob.bin`);
+    assert.equal(binary.data.file.kind, 'binary');
+    assert.equal(binary.data.file.content, null);
+    const image = await api(base, 'GET', `/api/projects/${project.id}/file?path=pixel.png`);
+    assert.equal(image.status, 200);
+    assert.equal(image.data.file.kind, 'image');
+    assert.match(image.data.file.rawUrl, /\/raw\?path=pixel\.png/);
+    const raw = await fetch(`${base}${image.data.file.rawUrl}`);
+    assert.equal(raw.status, 200);
+    assert.equal(raw.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Buffer.from(await raw.arrayBuffer()), png);
+    const rawNonImage = await fetch(`${base}/api/projects/${project.id}/raw?path=README.md`);
+    assert.equal(rawNonImage.status, 415);
+
+    // ---- traversal and missing files ----
+    const traversal = await api(base, 'GET', `/api/projects/${project.id}/file?path=..%2F..%2Fsecret.txt`);
+    assert.equal(traversal.status, 400);
+    const missing = await api(base, 'GET', `/api/projects/${project.id}/file?path=nope.txt`);
+    assert.equal(missing.status, 404);
+    const missingProject = await api(base, 'GET', '/api/projects/prj_missing/tree');
+    assert.equal(missingProject.status, 404);
+
+    // ---- changes ----
+    const changes = await api(base, 'GET', `/api/projects/${project.id}/changes`);
+    assert.equal(changes.status, 200);
+    assert.equal(typeof changes.data.isRepo, 'boolean');
+    assert.ok(Array.isArray(changes.data.files));
+    if (gitReady) {
+      assert.equal(changes.data.isRepo, true);
+      const byPath = new Map(changes.data.files.map((f) => [f.path, f]));
+      assert.equal(byPath.get('README.md')?.code, 'M');
+      assert.equal(byPath.get('src/app.js')?.code, 'M');
+      assert.equal(byPath.get('pixel.png')?.code, 'U');
+      assert.ok(byPath.get('README.md').additions >= 1);
+    }
+
+    // ---- artifacts: tool-referenced file + uncommitted workspace files ----
+    const sessionRes = await api(base, 'POST', '/api/sessions', { projectId: project.id, harnessId: 'mock' });
+    assert.equal(sessionRes.status, 201);
+    const sessionId = sessionRes.data.session.id;
+    server.store.getSession(sessionId).messages.push({
+      id: 'msg_artifact_tool',
+      role: 'assistant',
+      content: '',
+      toolCalls: [
+        {
+          id: 'tool_artifact_1',
+          name: 'write_file',
+          args: { file_path: path.join(panelRoot, 'README.md') },
+          status: 'done',
+          output: 'ok',
+        },
+      ],
+      createdAt: new Date().toISOString(),
+    });
+    const artifacts = await api(base, 'GET', `/api/projects/${project.id}/artifacts?sessionId=${sessionId}`);
+    assert.equal(artifacts.status, 200);
+    const artifactPaths = artifacts.data.artifacts.map((a) => a.path);
+    assert.ok(artifactPaths.includes('README.md'));
+    if (gitReady) {
+      assert.ok(artifactPaths.includes('pixel.png'));
+      assert.ok(artifactPaths.includes('src/app.js'));
+      assert.equal(artifacts.data.artifacts.find((a) => a.path === 'pixel.png').kind, 'image');
+    }
+
+    // ---- temporary sessions: flagged on create, removed on restart ----
+    const temp = await api(base, 'POST', '/api/sessions', { projectId: project.id, harnessId: 'mock', temporary: true });
+    assert.equal(temp.status, 201);
+    assert.equal(temp.data.session.temporary, true);
+    const tempId = temp.data.session.id;
+    const sent = await api(base, 'POST', `/api/sessions/${tempId}/messages`, { content: '临时对话' });
+    assert.equal(sent.status, 202);
+    await waitFor(
+      async () => {
+        const s = await api(base, 'GET', '/api/state');
+        const cur = s.data.sessions.find((x) => x.id === tempId);
+        return cur && cur.messages.length === 2 && cur.messages[1].status === 'done' ? cur : null;
+      },
+      { label: 'temporary session reply' },
+    );
+    const delTemp = await api(base, 'DELETE', `/api/sessions/${tempId}`);
+    assert.equal(delTemp.status, 200);
+
+    // leave a second temporary session behind to make sure restart cleans it up
+    const temp2 = await api(base, 'POST', '/api/sessions', { projectId: project.id, harnessId: 'mock', temporary: true });
+    assert.equal(temp2.status, 201);
+    const temp2Id = temp2.data.session.id;
+    assert.equal(server.store.state.sessions.some((s) => s.id === temp2Id), true);
+    await server.close();
+
+    const second = await boot();
+    try {
+      const restored = await api(second.url, 'GET', '/api/state');
+      assert.equal(restored.data.sessions.some((s) => s.id === temp2Id), false, 'temporary sessions do not survive restarts');
+      assert.equal(restored.data.sessions.some((s) => s.id === sessionId), true);
+    } finally {
+      await second.close();
+    }
+  } finally {
     await server.close().catch(() => {});
   }
 });

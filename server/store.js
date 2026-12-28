@@ -39,13 +39,15 @@ export class Store {
       state.settings = { defaultHarnessId: 'omp', ...(parsed.settings || {}) };
       state.projects = Array.isArray(parsed.projects) ? parsed.projects : [];
       state.sessions = Array.isArray(parsed.sessions)
-        ? parsed.sessions.map((s) => ({
-            model: null,
-            handle: null,
-            needsContext: false,
-            messages: [],
-            ...s,
-          }))
+        ? parsed.sessions
+            .filter((s) => !s?.temporary)
+            .map((s) => ({
+              model: null,
+              handle: null,
+              needsContext: false,
+              messages: [],
+              ...s,
+            }))
         : [];
       return state;
     } catch (error) {
@@ -153,7 +155,7 @@ export class Store {
     return this.state.sessions.find((s) => s.id === id) || null;
   }
 
-  createSession({ projectId, harnessId, model = null, handle = null }) {
+  createSession({ projectId, harnessId, model = null, handle = null, temporary = false }) {
     const project = this.getProject(projectId);
     if (!project) throw new HttpError(404, '项目不存在');
     const now = nowIso();
@@ -166,6 +168,7 @@ export class Store {
       handle: handle || null,
       handleConfirmed: false,
       needsContext: false,
+      temporary: Boolean(temporary),
       createdAt: now,
       updatedAt: now,
       messages: [],
@@ -185,6 +188,7 @@ export class Store {
       harnessId: session.harnessId,
       model: session.model || null,
       needsContext: Boolean(session.needsContext),
+      temporary: Boolean(session.temporary),
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
       messageCount: session.messages.length,

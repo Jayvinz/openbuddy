@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Folder, Menu } from 'lucide-react';
+import { Check, ChevronDown, Folder, Menu, PanelRight } from 'lucide-react';
 import type { Harness, Project } from '../types';
 import { cleanVersion } from '../format';
 import { KernelGlyph, MaturityBadge } from './Kernel';
@@ -12,7 +12,8 @@ interface TopbarProps {
   isDraft: boolean;
   running: boolean;
   needsContext: boolean;
-  model: string;
+  panelOpen: boolean;
+  onTogglePanel: () => void;
   onOpenSidebar: () => void;
   onConfigure: (patch: { harnessId?: string; model?: string }) => void;
 }
@@ -25,17 +26,13 @@ export function Topbar({
   isDraft,
   running,
   needsContext,
-  model,
+  panelOpen,
+  onTogglePanel,
   onOpenSidebar,
   onConfigure,
 }: TopbarProps) {
   const [open, setOpen] = useState(false);
-  const [modelInput, setModelInput] = useState(model || '');
   const anchorRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (open) setModelInput(model || '');
-  }, [open, model]);
 
   useEffect(() => {
     if (!open) return;
@@ -53,8 +50,6 @@ export function Topbar({
     };
   }, [open]);
 
-  const dirtyModel = modelInput.trim() !== (model || '').trim();
-
   const selectHarness = (next: Harness) => {
     if (!next.available) return;
     if (next.id === harness?.id) {
@@ -63,12 +58,6 @@ export function Topbar({
     }
     setOpen(false);
     onConfigure({ harnessId: next.id });
-  };
-
-  const applyModel = () => {
-    if (!dirtyModel) return;
-    setOpen(false);
-    onConfigure({ model: modelInput.trim() });
   };
 
   return (
@@ -106,6 +95,21 @@ export function Topbar({
       </div>
 
       <div className="topbar-actions">
+        <div className="panel-toggle-wrap">
+          <button
+            type="button"
+            className={`icon-btn panel-toggle ${panelOpen ? 'active' : ''}`}
+            onClick={onTogglePanel}
+            aria-label={panelOpen ? '收起右侧面板' : '打开右侧面板'}
+            aria-pressed={panelOpen}
+          >
+            <PanelRight size={19} strokeWidth={1.7} />
+          </button>
+          <span className="panel-tip" role="tooltip">
+            {panelOpen ? '收起右侧面板' : '打开右侧面板'} <kbd>Ctrl+Shift+B</kbd>
+          </span>
+        </div>
+
         <div className="popover-anchor" ref={anchorRef}>
           <button
             type="button"
@@ -118,7 +122,6 @@ export function Topbar({
           >
             <KernelGlyph harness={harness} size="sm" />
             <span className="ks-name">{harness?.name || '选择内核'}</span>
-            {model ? <span className="ks-tag">{model}</span> : null}
             <ChevronDown size={14} className={`chevron ${open ? 'up' : ''}`} />
           </button>
 
@@ -163,29 +166,7 @@ export function Topbar({
                 })}
               </div>
               <div className="kp-foot">
-                <label className="model-label" htmlFor="kernel-model-input">
-                  模型覆盖
-                </label>
-                <div className="model-row">
-                  <input
-                    id="kernel-model-input"
-                    value={modelInput}
-                    onChange={(event) => setModelInput(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault();
-                        applyModel();
-                      }
-                    }}
-                    placeholder="留空使用 CLI 默认模型"
-                    spellCheck={false}
-                    autoComplete="off"
-                  />
-                  <button type="button" className="btn-mini" disabled={!dirtyModel} onClick={applyModel}>
-                    应用
-                  </button>
-                </div>
-                <p className="model-hint">原样传给内核的模型参数；留空跟随 CLI 默认，切换内核时会自动清空。</p>
+                <p className="kp-foot-note">模型在输入框右下角切换；切换内核时会自动清空模型覆盖。</p>
               </div>
             </div>
           ) : null}

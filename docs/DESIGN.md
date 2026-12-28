@@ -21,7 +21,7 @@ OpenBuddy 想验证一个不同的假设：
 - 左侧：类似 WorkBuddy 的**项目 / 会话管理列表**；每个项目带 **`+` 按钮**，点击即在该项目下开始一个新会话（草稿态）。
 - 右侧：**会话对话主面板**——流式文本、思考过程、工具调用卡片、Markdown 代码高亮、错误 / 停止状态、用量与耗时。
 - 内核：`omp`、`Claude Code`、`opencode`、`Codex` 四个真实 CLI 适配器，加一个零配置的离线 `Demo 内核`。
-- 内核切换：会话顶栏下拉切换内核、设置模型覆盖；切换时保留转录并迁移上下文。
+- 内核切换：会话顶栏下拉切换内核，输入面板右下角切换 / 覆盖模型；切换时保留转录并迁移上下文。
 - 项目 / 会话 CRUD、内核探测与默认内核设置、桌面与移动端响应式布局。
 
 ### 非目标（本 MVP 不做）
@@ -36,6 +36,19 @@ OpenBuddy 想验证一个不同的假设：
 ## 2. 产品概览
 
 ### 2.1 主界面
+
+会话页采用三栏结构：左侧项目 / 会话列表、中间对话主面板、可收起的**右侧工作台**（标签页面板，默认在宽屏打开，顶栏按钮或 `Ctrl+Shift+B` 切换；移动端为全屏覆盖）。右侧工作台复刻 WorkBuddy 的新标签页：打开浏览器、查看文件夹、查看变更、新建临时对话，以及当前会话 / 工作区的「产物」列表。
+
+```text
+┌──────────────┬─────────────────────────────┬────────────────────────┐
+│ 项目 / 会话   │  对话主面板（流式消息 + 输入） │  ☑ 标签页 ×  +   ⤢ ⇥  │
+│              │                             │  打开浏览器             │
+│  + 新建会话   │                             │  查看文件夹             │
+│              │                             │  查看变更               │
+│              │                             │  新建临时对话           │
+│              │                             │  产物 (N)               │
+└──────────────┴─────────────────────────────┴────────────────────────┘
+```
 
 ```
 ┌──────────────────────────────┬──────────────────────────────────────────────────────────┐
@@ -160,7 +173,8 @@ openbuddy/
 │  ├─ index.js               # 启动入口（端口 / 优雅退出）
 │  ├─ app.js                 # 组装 Express、SSE、REST、静态资源（可测试导出）
 │  ├─ runs.js                # RunManager + 上下文迁移 buildReplayContext
-│  ├─ store.js               # JSON 存储与数据校验
+│  ├─ store.js               # JSON 存储与数据校验（temporary 会话不持久化）
+│  ├─ workspace.js           # 右侧面板：目录 / 文件预览 / 图片 raw / git 状态 / 产物
 │  ├─ util.js                # ID / 标题 / 用量归一化 / HttpError
 │  └─ harnesses/
 │     ├─ index.js            # 注册表：probeAll / 可用性缓存 / 默认内核
@@ -178,10 +192,10 @@ openbuddy/
 │     ├─ events.ts           # applyEvent：SSE 事件的幂等纯函数归约
 │     ├─ api.ts / types.ts / format.ts
 │     ├─ styles.css          # 设计令牌 + 全部组件样式（含响应式）
-│     └─ components/         # Sidebar / ChatPanel / Topbar / MessageList / ...
+│     └─ components/         # Sidebar / ChatPanel / Topbar / MessageList / RightPanel / ...
 ├─ tests/
 │  ├─ parsers.test.js        # 4 个解析器 + 上下文迁移 + 标题
-│  └─ api.test.js            # 真实 HTTP + SSE 的端到端流程（Mock 内核）
+│  └─ api.test.js            # 真实 HTTP + SSE 的端到端流程 + 右侧面板接口（Mock 内核）
 ├─ docs/DESIGN.md
 ├─ data/openbuddy.json       # 运行时生成（已 gitignore）
 └─ package.json
@@ -373,6 +387,7 @@ interface TurnContext {
       "model": null,
       "handle": "uuid-or-provider-session-id",
       "needsContext": false,
+      "temporary": false,             // 仅右侧面板临时对话为 true；不进入左侧列表，重启时清理
       "createdAt": "…",
       "updatedAt": "…",
       "messages": [
@@ -422,6 +437,7 @@ interface TurnContext {
 - `handle` 仅服务端使用，不包含在 `sessionMeta` 实时事件里。
 - 工具输出在服务端上限 12,000 字符，stderr 上限 6,000 字符，错误文本上限 1,800 字符，防止单条消息无限膨胀。
 - 用量统一归一化为 `{ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, costUsd }`。
+- `temporary: true` 的会话由右侧面板「新建临时对话」创建：仍在 `openbuddy.json` 中短暂存在以便 API / SSE 复用同一套运行管线，但启动加载时会被过滤；关闭标签页时前端调用 `DELETE /api/sessions/:id` 立即删除。
 
 ---
 
@@ -437,7 +453,7 @@ interface TurnContext {
 | `POST` | `/api/projects` | `{ path, name? }`；相对路径基于工作区根目录，缺失目录自动 `mkdir -p`；同目录重复 `409` |
 | `PATCH` | `/api/projects/:id` | `{ name }` 重命名 |
 | `DELETE` | `/api/projects/:id` | 移除项目及其会话（先停止相关运行中的 Run），不删除磁盘文件 |
-| `POST` | `/api/sessions` | `{ projectId, harnessId?, model? }`；未指定内核用默认内核；校验内核可用；按需 `createHandle()` |
+| `POST` | `/api/sessions` | `{ projectId, harnessId?, model?, temporary? }`；未指定内核用默认内核；校验内核可用；按需 `createHandle()`；`temporary: true` 用于右侧面板临时对话 |
 | `PATCH` | `/api/sessions/:id` | `{ title?, harnessId?, model? }`；运行中返回 `409`；切换内核执行 §6 语义 |
 | `DELETE` | `/api/sessions/:id` | 删除会话（运行中先停止） |
 | `POST` | `/api/sessions/:id/messages` | `{ content }`；返回 `202 { runId, sessionId, messageId }`，实际执行异步进行 |
@@ -445,6 +461,11 @@ interface TurnContext {
 | `GET` | `/api/harnesses` | 当前探测结果（缓存） |
 | `POST` | `/api/harnesses/probe` | 强制重新探测并广播 `harnesses:updated` |
 | `PATCH` | `/api/settings` | `{ defaultHarnessId }`；必须是存在且可用的内核 |
+| `GET` | `/api/projects/:id/tree?path=` | 右侧「文件夹」视图：单层目录列表（目录在前；过滤 `node_modules` / `.git`；上限 600 项） |
+| `GET` | `/api/projects/:id/file?path=` | 只读预览：Markdown / 文本返回内容（上限 1 MB，`truncated` 标记）；图片返回元数据与 `rawUrl`；二进制返回 `kind: binary` |
+| `GET` | `/api/projects/:id/raw?path=` | 图片原始字节（仅图片扩展名，带 `X-Content-Type-Options: nosniff` 与 `CSP sandbox`） |
+| `GET` | `/api/projects/:id/changes` | 右侧「变更」视图：`{ isRepo, branch, files: [{ path, code, raw, label, additions, deletions }], error }`，来自 `git status --porcelain=v1 -uall` 与 `git diff --numstat HEAD` |
+| `GET` | `/api/projects/:id/artifacts?sessionId=` | 右侧「产物」列表：会话工具调用涉及的文件 + 项目未提交文件（仅存在的文件，去重，最多 60 项） |
 
 错误统一返回 `{ "error": "中文说明" }` 与对应 HTTP 状态码（400 / 404 / 409 / 413 / 500）。
 
@@ -486,6 +507,8 @@ state: AppState | null          // 服务端全量状态 + SSE 增量归约
 activeSessionId: string | null  // 当前查看的已有会话
 draft: { projectId, harnessId, model } | null   // 当前新会话草稿（不落盘）
 sidebarOpen                     // 移动端抽屉
+panelOpen / panelMax / panelWidth              // 右侧工作台开关、最大化、宽度（localStorage 记忆）
+panelTabs: PanelTab[] / activePanelTabId       // 标签页：new | browser | folder | changes | file | scratch
 modals: newProject | kernelManager | renameProject | confirm
 toasts[] / probing
 ```
@@ -495,6 +518,7 @@ toasts[] / probing
 - 切换会话 / 草稿时组件重挂载，输入框与滚动位置自然重置；运行中的会话切走再切回，靠 `state.activeRuns` 与 SSE 持续合并恢复完整现场。
 - 草稿发送：`createSession → 本地 applyEvent(session:created) → setActiveSessionId → sendMessage`；之后由 SSE 的 `run:start` 接管消息呈现。
 - 配置分发：`onConfigure({harnessId?, model?})` 对草稿是纯本地更新；对已有会话调用 `PATCH /api/sessions/:id` 并把响应再喂给 `applyEvent`。
+- 右侧面板状态与规则：切换项目时重置标签页并删除旧项目的临时对话；关闭最后一个标签页自动收起面板；再次打开时自动补一个「新标签页」；`temporary` 会话由 SSE 照常合并进 `state.sessions`，但侧栏与初始选中会话会跳过 `temporary`。
 
 ### 9.2 侧边栏（`Sidebar`）
 
@@ -509,7 +533,7 @@ toasts[] / probing
 ### 9.3 对话主面板（`ChatPanel`）
 
 - **顶栏（`Topbar`）**：标题、草稿 / 上下文待迁移 / 运行中徽标；项目名 + 等宽字体完整路径；右侧内核胶囊按钮。
-  - 内核浮层：说明文案、全部内核选项（不可用项禁用并显示原因）、模型覆盖输入 + 应用按钮（Enter 也可应用）。
+  - 内核浮层：说明文案、全部内核选项（不可用项禁用并显示原因），底部提示「模型在输入框右下角切换」。
   - 运行中内核按钮禁用（后端同样会拒绝）。
 - **新会话主页**：Logo、`NEW SESSION · 项目名`、大标题、路径说明、内核卡片网格（3 列，含第 6 张「接入自定义内核」说明卡）、三条快捷提示词（点击填入输入框并聚焦）、自动批准安全提示。
 - **消息流（`MessageList`）**：
@@ -523,17 +547,35 @@ toasts[] / probing
   - **停止**：`已手动停止` 胶囊；助手消息 `status = stopped`。
   - **元信息行**：总 tokens（悬停显示输入 / 输出 / 缓存读取）、费用（仅 >0 时）、耗时。
   - 自动滚动：用户接近底部（<140px）时随内容增长自动跟随；用户上翻后停止跟随并出现「回到底部」按钮。
-- **输入区（`Composer`）**：自适应高度（最多 200px）的 textarea；Enter 发送、Shift+Enter 换行、兼容中文输入法组合态（`isComposing` / `keyCode 229`）；运行中发送按钮变为停止按钮；提交中显示加载态；内核不可用时整个输入区禁用并显示黄色原因条；底部元信息展示当前内核、`工具自动批准`、项目路径与快捷键提示。
+- **输入区（`Composer`，复刻 WorkBuddy 会话页输入面板）**：整张圆角卡片内分两层——
+  - 上层：自适应高度（最多 200px）的 textarea；占位文案「今天帮你做些什么？@ 添加上下文，/调用技能与指令」；Enter 发送、Shift+Enter 换行、兼容中文输入法组合态（`isComposing` / `keyCode 229`）。
+  - 下层工具栏（卡片内）：左侧 `+`（弹出「添加上下文」，可把 `@<项目路径>` 插入光标处，附件与文件选择器留待后续）、`允许完全访问` 权限胶囊（橙红警示色；弹出权限说明：当前仅自动批准，逐次确认列为 P1）；右侧空闲 / 运行状态环（运行中旋转）、模型选择器（显示当前生效模型：模型覆盖 → 当前内核最近一次回复的模型，弹层内可设置覆盖 / 恢复 CLI 默认）、语音输入（Web Speech API，浏览器不支持时禁用并提示）、圆形发送按钮（空输入为浅绿禁用态，可发送为品牌绿；运行中变为停止按钮，提交中显示加载态）。
+  - 内核不可用时整张卡片禁用（虚线底 + 黄色原因条）；旧版底部的内核 / 路径元信息行已移除，由顶栏与权限胶囊承担。
 - **响应式**：≤900px 隐藏侧栏为抽屉、顶部显示菜单按钮；≤640px 内核卡片单列、内核浮层改为全宽固定面板、隐藏路径面包屑与模型 chip 截断、代码块与工具卡片保持可读。`prefers-reduced-motion` 下关闭动画。
 
-### 9.4 弹窗与反馈（`Modals`）
+### 9.4 右侧工作台（`RightPanel`）
+
+复刻 WorkBuddy 会话页右侧标签页面板，与 `ChatPanel` 并排放在 `.workspace` 中：
+
+- **顶栏标签条**：当前标签为浅绿胶囊（图标 + 标题 + 关闭 ×），`+` 新建「新标签页」；右侧为最大化 / 还原（隐藏对话区，面板占满工作区）与收起按钮。标签支持中键关闭、窄屏横向滚动并自动滚动到当前标签；鼠标悬停顶栏开关显示「打开 / 收起右侧面板 Ctrl+Shift+B」深色提示。
+- **新标签页**：快捷操作纵向列表（打开浏览器、查看文件夹、查看变更、新建临时对话，带分隔线）；下方「产物 (N) ⌄」可折叠，展示产物文件名 + 文件类型徽标（Markdown 青绿 `M↓`、图片蓝色、代码灰色），点击在新标签页中打开只读预览。
+- **查看文件夹**：单层目录浏览，面包屑可回上级；目录优先排序，隐藏 `node_modules` / `.git`；文件显示类型徽标与大小，点击打开文件标签页。
+- **只读文件预览**：Markdown 使用现有 `Markdown` 组件渲染（`resolveImage` 把相对图片路径改写到项目 `/raw` 接口，因此 README 内嵌截图可正常显示）；文本 / 代码在等宽 `<pre>` 中显示（>1 MB 截断并提示）；图片带棋盘格背景自适应显示；二进制显示不可预览占位。工具栏提供路径、大小、复制路径与重新读取。
+- **查看变更**：展示分支名、变更数量、每条记录的状态徽标（`M / A / D / R / C / U / T`）、增删行数与路径；点击非删除文件打开预览；非 Git 目录与干净工作区有明确空状态。
+- **内置浏览器**：地址栏支持 URL 或搜索词（`normalizeUrl` 自动补协议 / 转为 Bing 搜索）；支持刷新与在新窗口打开；本地地址用 `<iframe>` 直接渲染，外部站点底部提示「部分网站不允许被嵌入」。地址栏为空时展示起始页与快捷链接。
+- **新建临时对话**：在面板内嵌一个紧凑对话标签页（复用 `MessageList` 渲染消息与工具卡片）；首次发送才调用 `POST /api/sessions { temporary: true }`，因此关闭未发言的标签页不会产生记录。标签标题随会话标题更新；关闭标签页调用 `DELETE /api/sessions/:id` 停止并删除临时会话；页签顶部提示条说明「不会出现在左侧列表，关闭标签页后自动删除」。输入区 Enter 发送、Shift+Enter 换行，运行中显示停止按钮。
+- **产物聚合**：`GET /api/projects/:id/artifacts` 先从当前会话所有 `toolCalls.args` 中提取路径类参数（`file_path / path / target_file / file / …` 等）并校验文件仍在项目内，再合并 `git status` 中未提交且存在的文件（按修改时间倒序）；只读、只返回元数据，不读取文件内容。流式文本增量期间不会重复请求，仅在工具状态变化或回合结束时刷新。
+- **布局与响应式**：桌面端面板宽度默认为 456px（`clamp(320px, –rp-w, 100vw − 696px)` 随视口收缩），左缘拖动条可调宽（320–760px，视口上限），宽度与开关写入 `localStorage`；≤900px 面板变为 `position: fixed; inset: 0` 全屏覆盖，并隐藏最大化与拖动手柄（效果见 `docs/screenshots/right-panel-mobile.png`）。
+- **快捷键**：全局 `Ctrl+Shift+B`（macOS 兼容 `⌘`）切换面板；无项目上下文（欢迎页）时不响应。
+
+### 9.5 弹窗与反馈（`Modals`）
 
 - **新建项目**：名称（可选）、工作目录（绝对路径或相对工作区根目录）、快捷按钮「使用当前工作区 / 新建示例目录」、目录自动创建与安全提示、内联错误。
 - **内核管理**：解释内核扩展架构；列出 5 个内核的状态、成熟度、版本、命令、路径、不可用原因；可「设为默认」「重新检测全部内核」。
 - **重命名项目** / **确认对话框**（删除会话、移除项目）：删除类操作用红色主按钮并明确「不删除本地文件」。
 - **Toast**：顶部居中，成功 / 信息 / 错误三种色调；错误停留更久；最多同时 3 条。
 
-### 9.5 视觉系统
+### 9.6 视觉系统
 
 | 令牌 | 值 | 用途 |
 | --- | --- | --- |
@@ -566,6 +608,7 @@ toasts[] / probing
 5. **停止机制**：`POST /stop` 触发 `AbortSignal` → 适配器 `killTree`（Windows 使用 `taskkill /T /F` 终止进程树），并确保会话回到可继续状态。
 6. **数据**：转录以明文 JSON 保存在本机 `data/openbuddy.json`；模型凭据由各 CLI 自己管理，OpenBuddy 不读取、不存储 API Key。
 7. **路径校验**：`POST /api/projects` 拒绝文件路径、重复目录（Windows 下大小写不敏感比较）、空路径；消息长度上限 60,000 字符，请求体上限 1MB。
+8. **右侧工作台文件访问**：`tree / file / raw` 只接受项目内相对路径，拒绝 `..`、绝对路径与盘符，并对符号链接解析真实路径后再校验一次；`raw` 只允许图片 MIME 并附 `CSP sandbox`；所有文件视图为**只读**。内置浏览器由 `iframe` 以 `sandbox` 属性加载外部页面，外部站点无法读取本地页面上下文。
 
 ### 建议的下一步安全能力（P1）
 
@@ -578,7 +621,7 @@ toasts[] / probing
 
 ## 11. 验证状态
 
-### 11.1 自动化测试（`npm test`，9 项全部通过）
+### 11.1 自动化测试（`npm test`，10 项全部通过）
 
 `tests/parsers.test.js`
 
@@ -595,6 +638,7 @@ toasts[] / probing
 - 内核切换：转录保留、handle 重置、`needsContext` 语义；下一轮回复确认收到迁移摘要。
 - 并发发送 409、停止运行、空消息 400、空闲停止 404。
 - 设置默认内核、空会话删除、重启后数据恢复、删除项目级联删除会话但保留磁盘文件。
+- 右侧面板接口：目录树排序与隐藏项、relative 路径解析、Markdown / 文本 / 二进制 / 图片预览与 `raw` 字节一致、非图片 `raw` 415、路径越界 400、缺失 404、git 状态与 numstat、产物集合（会话工具文件 + 未提交文件）、临时会话创建 / 删除 / 重启后不恢复。
 
 ### 11.2 真实内核联调（本机）
 
@@ -610,6 +654,8 @@ toasts[] / probing
 
 使用 Playwright（本机 Chrome，无头模式）在 1440×900 与 390×844 两种视口下检查了：会话主面板、内核切换浮层、项目 `+` 新建会话主页、Demo 工具卡片展开、内核管理弹窗、新建项目弹窗、移动端会话页与侧栏抽屉。
 
+右侧工作台端到端检查（22 项全部通过）：桌面默认展开、顶栏开关提示与 `Ctrl+Shift+B` 开关、文件夹浏览与面包屑、Markdown 相对图片解析、图片预览、Git 变更列表、标签页新建 / 切换 / 关闭与相邻选中、浏览器内嵌加载、临时对话创建 → 发送 → 侧栏隐藏 → 关闭标签页删除临时会话、最大化 / 还原、拖动调宽；移动端（390×844）面板全屏覆盖且无横向溢出、可正常打开目录并收起；控制台无报错。
+
 ---
 
 ## 12. 路线图
@@ -619,7 +665,7 @@ toasts[] / probing
 - **权限策略与审批流**：只读 / 工作区写入 / 自动执行三档；统一的工具审批卡片（批准 / 拒绝 / 本会话内总是允许），并按内核映射权限参数。
 - **迁移前的摘要预览**：切换内核时展示即将注入的历史摘要，可编辑 / 排除某条，再确认迁移。
 - **附件与多模态输入**：图片、文件粘贴；按内核能力映射为 `@file` 或 `--image` / `-f`。
-- **变更可视化**：工具 `file_change` / `apply_patch` 的 Diff 视图；项目文件树与只读预览。
+- **工作台增强**：行内 Diff 查看器（在现有 Git 变更列表上展开 patch）、终端标签页、文件编辑与保存、产物按会话精确归因。
 - **内核配置面板**：每个内核的默认模型、额外参数、环境变量（凭据仍由 CLI 管理或存入系统钥匙串，不落 JSON 明文）。
 - **桌面壳**：Tauri 或 Electron 打包，系统托盘、目录选择器、通知。
 - **会话管理增强**：手动重命名、置顶、归档、按内核筛选、转录导出 Markdown / JSON。
@@ -644,3 +690,6 @@ toasts[] / probing
 6. Codex 适配器尚未在已登录环境完成端到端实测，成熟度标为 Beta。Claude Code 适配器依赖 CLI 自身的模型配置：若要改用其他模型，需修改 `~/.claude/settings.json`（或通过 shell 环境变量）指向对应网关——OpenBuddy 的模型覆盖只透传 `--model`，而当前 commandcode 套餐会拒绝 `claude-*` 系列模型，故保持与 OMP 相同的 `deepseek/deepseek-v4.1-flash`。
 7. 单文件 JSON 存储适合本地单用户与数百个会话；更大规模应切换 SQLite 等嵌入式数据库。
 8. 没有清理草稿的显式按钮：草稿只存在于前端内存，切换会话、刷新页面或删除项目都会使其消失。
+9. 右侧工作台的文件 / 产物视图是只读的，且产物列表是启发式的（会话工具调用的路径参数 + 项目未提交文件），并非精确的「本次会话新生成文件」；预览支持 ≤1 MB 文本与常见图片，二进制文件不展示内容。
+10. 内置浏览器依赖 `iframe`：真实产品中禁止被嵌入的站点（GitHub、Bing、多数需要登录的站点）会显示空白，只能在新窗口打开；地址栏未实现历史前进 / 后退、Cookie 隔离或下载。
+11. 右侧面板标签页与宽度只在当前浏览器本地记忆 UI 偏好，不随项目 / 会话持久化到服务端；切换项目会重置为「新标签页」。临时对话关闭标签页即删除，不做归档。

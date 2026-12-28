@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { AlertCircle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
 import { api } from './api';
 import { applyEvent } from './events';
 import { errorMessage } from './format';
-import type { AppState, Draft, Project, ServerEvent, Session } from './types';
+import type { AppState, Draft, PanelTab, PanelTabKind, Project, ServerEvent, Session } from './types';
 import { BrandMark } from './components/BrandMark';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal } from './components/Modals';
+import { RightPanel } from './components/RightPanel';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
 
@@ -24,6 +25,12 @@ interface ConfirmState {
 }
 
 const FALLBACK_ORDER = ['omp', 'opencode', 'claude', 'codex', 'mock'];
+const PANEL_WIDTH_DEFAULT = 456;
+const PANEL_WIDTH_MIN = 320;
+const PANEL_WIDTH_MAX = 760;
+const PANEL_WIDTH_STORAGE = 'openbuddy.panel.width';
+const PANEL_OPEN_STORAGE = 'openbuddy.panel.open';
+type QuickPanelKey = 'browser' | 'folder' | 'changes' | 'scratch';
 
 function pickDefaultHarness(state: AppState): string {
   const available = new Set(state.harnesses.filter((h) => h.available).map((h) => h.id));
@@ -82,6 +89,111 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
 
+  // ---------- right panel (workspace tabs) ----------
+  const [panelOpen, setPanelOpen] = useState<boolean>(() => {
+    try {
+      const stored = window.localStorage.getItem(PANEL_OPEN_STORAGE);
+      if (stored === '0') return false;
+      if (stored === '1') return true;
+    } catch {
+      /* storage may be unavailable */
+    }
+    return window.innerWidth >= 1180;
+  });
+  const [panelMax, setPanelMax] = useState(false);
+  const [panelWidth, setPanelWidth] = useState<number>(() => {
+    try {
+      const stored = Number(window.localStorage.getItem(PANEL_WIDTH_STORAGE));
+      if (Number.isFinite(stored) && stored >= PANEL_WIDTH_MIN && stored <= PANEL_WIDTH_MAX) return Math.round(stored);
+    } catch {
+      /* ignore */
+    }
+    return PANEL_WIDTH_DEFAULT;
+  });
+  const panelTabSeq = useRef(0);
+  const makePanelTab = useCallback((kind: PanelTabKind = 'new', patch: Partial<PanelTab> = {}): PanelTab => {
+    panelTabSeq.current += 1;
+    return { id: `tab_${Date.now().toString(36)}_${panelTabSeq.current}`, kind, ...patch };
+  }, []);
+  const [panelTabs, setPanelTabs] = useState<PanelTab[]>(() => [{ id: 'tab_initial', kind: 'new' }]);
+  const [activePanelTabId, setActivePanelTabId] = useState<string | null>('tab_initial');
+
+  // Derived before the early returns below so panel hooks always run unconditionally.
+  const activeSession = state && activeSessionId ? state.sessions.find((s) => s.id === activeSessionId) || null : null;
+  const activeProject = state && activeSession ? state.projects.find((p) => p.id === activeSession.projectId) || null : null;
+  const draftProject = state && draft ? state.projects.find((p) => p.id === draft.projectId) || null : null;
+  const showDraft = Boolean(draft && draftProject && !activeSession);
+  const panelProject = activeProject || (showDraft ? draftProject : null);
+  const panelProjectId = panelProject?.id || null;
+  const panelVisible = panelOpen && Boolean(panelProject);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PANEL_OPEN_STORAGE, panelOpen ? '1' : '0');
+    } catch {
+      /* ignore */
+    }
+  }, [panelOpen]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PANEL_WIDTH_STORAGE, String(panelWidth));
+    } catch {
+      /* ignore */
+    }
+  }, [panelWidth]);
+
+  useEffect(() => {
+    if (!panelOpen) setPanelMax(false);
+  }, [panelOpen]);
+
+  // Keep at least one tab whenever the panel is visible, and keep the active tab valid.
+  useEffect(() => {
+    if (!panelOpen || !panelProjectId) return;
+    if (panelTabs.length === 0) {
+      const fresh = makePanelTab('new');
+      setPanelTabs([fresh]);
+      setActivePanelTabId(fresh.id);
+      return;
+    }
+    if (!activePanelTabId || !panelTabs.some((tab) => tab.id === activePanelTabId)) {
+      setActivePanelTabId(panelTabs[0].id);
+    }
+  }, [panelOpen, panelProjectId, panelTabs, activePanelTabId, makePanelTab]);
+
+  // Switching projects resets the workbench tabs and drops scratch conversations from the old project.
+  const prevPanelProjectId = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = prevPanelProjectId.current;
+    if (previous === panelProjectId) return;
+    prevPanelProjectId.current = panelProjectId;
+    if (previous) {
+      for (const tab of panelTabs) {
+        if (tab.kind === 'scratch' && tab.sessionId) void api.deleteSession(tab.sessionId).catch(() => {});
+      }
+    }
+    if (panelProjectId) {
+      const fresh = makePanelTab('new');
+      setPanelTabs([fresh]);
+      setActivePanelTabId(fresh.id);
+      setPanelMax(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelProjectId, makePanelTab]);
+
+  // Ctrl+Shift+B toggles the right panel, matching WorkBuddy.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'b') {
+        if (!panelProjectId) return;
+        event.preventDefault();
+        setPanelOpen((value) => !value);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [panelProjectId]);
+
   const pushToast = useCallback((message: string, tone: ToastTone = 'info') => {
     const id = (toastSeq.current += 1);
     setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
@@ -103,7 +215,8 @@ export default function App() {
         const next = await api.getState();
         if (cancelled) return;
         setState(next);
-        setActiveSessionId((current) => current ?? next.sessions[0]?.id ?? null);
+        const initial = next.sessions.find((session) => !session.temporary);
+        setActiveSessionId((current) => current ?? initial?.id ?? null);
       } catch (error) {
         if (!cancelled) setBootError(errorMessage(error));
       } finally {
@@ -396,10 +509,73 @@ export default function App() {
     return <BootErrorScreen message={bootError || '无法获取应用状态'} onRetry={() => setBootNonce((n) => n + 1)} />;
   }
 
-  const activeSession = activeSessionId ? state.sessions.find((s) => s.id === activeSessionId) || null : null;
-  const activeProject = activeSession ? state.projects.find((p) => p.id === activeSession.projectId) || null : null;
-  const draftProject = draft ? state.projects.find((p) => p.id === draft.projectId) || null : null;
-  const showDraft = Boolean(draft && draftProject && !activeSession);
+  // ---------- right panel handlers ----------
+  const togglePanel = () => setPanelOpen((value) => !value);
+
+  const addPanelTab = () => {
+    const fresh = makePanelTab('new');
+    setPanelTabs((prev) => [...prev, fresh]);
+    setActivePanelTabId(fresh.id);
+  };
+
+  const selectPanelTab = (id: string) => setActivePanelTabId(id);
+
+  const updatePanelTab = (id: string, patch: Partial<PanelTab>) => {
+    setPanelTabs((prev) => prev.map((tab) => (tab.id === id ? { ...tab, ...patch } : tab)));
+  };
+
+  const closePanelTab = (id: string) => {
+    const index = panelTabs.findIndex((tab) => tab.id === id);
+    if (index < 0) return;
+    const closing = panelTabs[index];
+    if (closing.kind === 'scratch' && closing.sessionId) {
+      void api.deleteSession(closing.sessionId).catch(() => {});
+    }
+    const next = panelTabs.filter((tab) => tab.id !== id);
+    setPanelTabs(next);
+    if (activePanelTabId === id) {
+      const fallback = next[index] || next[index - 1] || null;
+      setActivePanelTabId(fallback ? fallback.id : null);
+      if (next.length === 0) setPanelOpen(false);
+    }
+  };
+
+  const quickPanelAction = (key: QuickPanelKey) => {
+    const fresh = makePanelTab(key);
+    setPanelTabs((prev) => [...prev, fresh]);
+    setActivePanelTabId(fresh.id);
+  };
+
+  const openPanelFile = (filePath: string) => {
+    const existing = panelTabs.find((tab) => tab.kind === 'file' && tab.target === filePath);
+    if (existing) {
+      setActivePanelTabId(existing.id);
+      return;
+    }
+    const fresh = makePanelTab('file', { target: filePath });
+    setPanelTabs((prev) => [...prev, fresh]);
+    setActivePanelTabId(fresh.id);
+  };
+
+  const startPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = panelWidth;
+    const onMove = (moveEvent: PointerEvent) => {
+      const viewportCap = Math.min(PANEL_WIDTH_MAX, Math.max(PANEL_WIDTH_MIN, window.innerWidth - 360 - 420));
+      const next = Math.min(viewportCap, Math.max(PANEL_WIDTH_MIN, startWidth + (startX - moveEvent.clientX)));
+      setPanelWidth(Math.round(next));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      document.body.classList.remove('rp-resizing');
+    };
+    document.body.classList.add('rp-resizing');
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   return (
     <div className="app-shell">
@@ -421,7 +597,7 @@ export default function App() {
       />
       {sidebarOpen ? <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} aria-hidden="true" /> : null}
 
-      <div className="workspace">
+      <div className={`workspace ${panelVisible && panelMax ? 'panel-max' : ''}`}>
         {activeSession && activeProject ? (
           <ChatPanel
             key={`session:${activeSession.id}`}
@@ -431,6 +607,8 @@ export default function App() {
             harnesses={state.harnesses}
             running={Boolean(state.activeRuns[activeSession.id])}
             probing={probing}
+            panelOpen={panelVisible}
+            onTogglePanel={togglePanel}
             onOpenSidebar={() => setSidebarOpen(true)}
             onConfigure={(patch) => void configureSession(activeSession, patch)}
             onSend={(content) => sendExisting(activeSession.id, content)}
@@ -446,6 +624,8 @@ export default function App() {
             harnesses={state.harnesses}
             running={false}
             probing={probing}
+            panelOpen={panelVisible}
+            onTogglePanel={togglePanel}
             onOpenSidebar={() => setSidebarOpen(true)}
             onConfigure={configureDraft}
             onSend={sendDraft}
@@ -461,6 +641,33 @@ export default function App() {
             onOpenKernelManager={() => setKernelManagerOpen(true)}
           />
         )}
+
+        {panelVisible && panelProject ? (
+          <RightPanel
+            project={panelProject}
+            session={activeSession}
+            harnesses={state.harnesses}
+            sessions={state.sessions}
+            activeRuns={state.activeRuns}
+            tabs={panelTabs}
+            activeTabId={activePanelTabId}
+            maximized={panelMax}
+            width={panelWidth}
+            onSelectTab={selectPanelTab}
+            onAddTab={addPanelTab}
+            onCloseTab={closePanelTab}
+            onUpdateTab={updatePanelTab}
+            onQuickAction={quickPanelAction}
+            onOpenFile={openPanelFile}
+            onToggleMax={() => setPanelMax((value) => !value)}
+            onClosePanel={() => {
+              setPanelOpen(false);
+              setPanelMax(false);
+            }}
+            onResizeStart={startPanelResize}
+            onToast={pushToast}
+          />
+        ) : null}
       </div>
 
       <NewProjectModal
