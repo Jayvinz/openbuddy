@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { AlertCircle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
 import { api } from './api';
 import { applyEvent } from './events';
 import { errorMessage } from './format';
-import type { AppState, Draft, PanelTab, PanelTabKind, Project, ServerEvent, Session } from './types';
+import type { AppState, Draft, GroupSortMode, PanelTab, PanelTabKind, Project, ServerEvent, Session } from './types';
 import { BrandMark } from './components/BrandMark';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal } from './components/Modals';
@@ -123,6 +123,32 @@ export default function App() {
   const activeProject = state && activeSession ? state.projects.find((p) => p.id === activeSession.projectId) || null : null;
   const draftProject = state && draft ? state.projects.find((p) => p.id === draft.projectId) || null : null;
   const showDraft = Boolean(draft && draftProject && !activeSession);
+
+  /**
+   * A task can be ungrouped (e.g. after its group was removed). ChatPanel only needs `project` for
+   * the new-task page, so an ungrouped task gets a read-only stand-in built from its own cwd —
+   * otherwise opening such a task would fall back to the welcome screen and look broken.
+   */
+  const ungroupedProject = useMemo<Project | null>(() => {
+    if (!activeSession || activeSession.projectId || !activeSession.cwd) return null;
+    const path = activeSession.cwd;
+    const name = path.split(/[\\/]/).filter(Boolean).pop() || '未归组';
+    return {
+      id: `ungrouped:${activeSession.id}`,
+      name,
+      path,
+      folders: [{ path, primary: true, displayName: null }],
+      pinned: false,
+      pinOrder: null,
+      sortOrder: 0,
+      sourceKind: 'user',
+      lastActivityAt: activeSession.updatedAt,
+      createdAt: activeSession.createdAt,
+      updatedAt: activeSession.updatedAt,
+    };
+  }, [activeSession]);
+
+  const chatProject = activeProject || ungroupedProject;
   const panelProject = activeProject || (showDraft ? draftProject : null);
   const panelProjectId = panelProject?.id || null;
   const panelVisible = panelOpen && Boolean(panelProject);
@@ -319,23 +345,45 @@ export default function App() {
     const res = await api.updateProject(projectId, { name });
     setState((prev) => (prev ? applyEvent(prev, { type: 'project:updated', project: res.project }) : prev));
     setRenameProject(null);
-    pushToast('项目已重命名', 'success');
+    pushToast('分组已重命名', 'success');
   };
 
+  /**
+   * Removing a group keeps its tasks by default (WorkBuddy semantics): they become ungrouped and
+   * stay reachable in the "recent" section. Deleting the conversations is a separate, explicit
+   * decision, which is why the confirm text promises the tasks survive.
+   */
   const requestDeleteProject = (project: Project) => {
-    const count = state?.sessions.filter((s) => s.projectId === project.id).length || 0;
+    const tasks = state?.sessions.filter((s) => s.projectId === project.id && !s.archivedAt) || [];
+    const count = tasks.length;
+    const description =
+      count === 0
+        ? `确认后将从列表中移除分组「${project.name}」，请确认是否移除？本地文件夹不会被删除。`
+        : `该分组下有 ${count} 个任务。移除分组后这些任务将保留，可在「最近」中继续查看。本地文件夹不会被删除。`;
     setConfirm({
-      title: '移除项目',
-      description: `将从 OpenBuddy 移除项目「${project.name}」及其 ${count} 个会话记录。本地目录和文件不会被删除。`,
-      confirmLabel: '移除项目',
+      title: '移除分组',
+      description,
+      confirmLabel: '确认移除',
       action: async () => {
         try {
-          await api.deleteProject(project.id);
-          if (activeSessionId && state?.sessions.some((s) => s.id === activeSessionId && s.projectId === project.id)) {
-            setActiveSessionId(null);
-          }
+          const res = await api.deleteProject(project.id);
+          setState((prev) =>
+            prev
+              ? applyEvent(prev, {
+                  type: 'project:deleted',
+                  projectId: project.id,
+                  sessionIds: res.sessionIds,
+                  detachedSessionIds: res.detachedSessionIds,
+                })
+              : prev,
+          );
           if (draft?.projectId === project.id) setDraft(null);
-          pushToast(`已移除项目「${project.name}」`, 'success');
+          pushToast(
+            res.detachedSessionIds.length > 0
+              ? `已移除分组，${res.detachedSessionIds.length} 个任务已移到「最近」`
+              : `已移除分组「${project.name}」`,
+            'success',
+          );
         } catch (error) {
           pushToast(errorMessage(error), 'error');
         } finally {
@@ -348,9 +396,49 @@ export default function App() {
   const handleCopyPath = async (project: Project) => {
     try {
       await navigator.clipboard.writeText(project.path);
-      pushToast('已复制项目路径', 'success');
+      pushToast('已复制分组路径', 'success');
     } catch {
-      pushToast('复制失败，请手动复制项目路径', 'error');
+      pushToast('复制失败，请手动复制分组路径', 'error');
+    }
+  };
+
+  // ---------- pinning & sidebar sorting ----------
+  const handleTogglePinProject = async (project: Project) => {
+    try {
+      const res = await api.pinProject(project.id, !project.pinned);
+      setState((prev) => (prev ? applyEvent(prev, { type: 'project:updated', project: res.project }) : prev));
+      pushToast(project.pinned ? '已取消置顶' : '已置顶', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  const handleTogglePinSession = async (session: Session) => {
+    try {
+      const res = await api.pinSession(session.id, !session.pinned);
+      setState((prev) => (prev ? applyEvent(prev, { type: 'session:updated', session: res.session }) : prev));
+      pushToast(session.pinned ? '已取消置顶' : '已置顶', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  const handleSetGroupSortMode = async (mode: GroupSortMode) => {
+    try {
+      const res = await api.updateSettings({ sidebar: { groupSortMode: mode } });
+      setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
+      pushToast(mode === 'manual' ? '已切换为手动排序' : '已切换为更新时间排序', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  const handleSetHideOtherInRecent = async (hidden: boolean) => {
+    try {
+      const res = await api.updateSettings({ sidebar: { hideOtherSectionsInRecent: hidden } });
+      setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
     }
   };
 
@@ -594,15 +682,19 @@ export default function App() {
         onDeleteProject={requestDeleteProject}
         onCopyPath={(project) => void handleCopyPath(project)}
         onDeleteSession={requestDeleteSession}
+        onTogglePinProject={(project) => void handleTogglePinProject(project)}
+        onTogglePinSession={(session) => void handleTogglePinSession(session)}
+        onSetGroupSortMode={(mode) => void handleSetGroupSortMode(mode)}
+        onSetHideOtherInRecent={(hidden) => void handleSetHideOtherInRecent(hidden)}
       />
       {sidebarOpen ? <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} aria-hidden="true" /> : null}
 
       <div className={`workspace ${panelVisible && panelMax ? 'panel-max' : ''}`}>
-        {activeSession && activeProject ? (
+        {activeSession && chatProject ? (
           <ChatPanel
             key={`session:${activeSession.id}`}
             mode="session"
-            project={activeProject}
+            project={chatProject}
             session={activeSession}
             harnesses={state.harnesses}
             running={Boolean(state.activeRuns[activeSession.id])}

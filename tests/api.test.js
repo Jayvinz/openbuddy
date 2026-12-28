@@ -252,14 +252,19 @@ test('API + mock kernel: projects, sessions, SSE streaming, kernel switch, stop,
       assert.equal(restoredSession.messages[1].content, a1.content);
       assert.equal(restoredSession.title, '请介绍一下这个项目的基本情况');
 
-      // ---- deleting a project removes its sessions but keeps files on disk ----
+      // ---- removing a group KEEPS its tasks (WorkBuddy semantics) and never touches files ----
       const deleted = await api(second_server.url, 'DELETE', `/api/projects/${project.id}`);
       assert.equal(deleted.status, 200);
       assert.ok(deleted.data.sessionIds.includes(session.id));
+      assert.equal(deleted.data.sessionsDeleted, false);
+      assert.ok(deleted.data.detachedSessionIds.includes(session.id));
       const afterDelete = await api(second_server.url, 'GET', '/api/state');
       assert.equal(afterDelete.data.projects.length, 0);
-      assert.equal(afterDelete.data.sessions.length, 0);
-      assert.equal(fs.existsSync(path.join(project.path, 'hello.txt')), true, 'deleting a project must not delete local files');
+      assert.equal(afterDelete.data.sessions.length, 1, 'the task survives the group removal');
+      const survivor = afterDelete.data.sessions[0];
+      assert.equal(survivor.id, session.id);
+      assert.equal(survivor.projectId, null, 'and becomes ungrouped, i.e. shows up in "recent"');
+      assert.equal(fs.existsSync(path.join(project.path, 'hello.txt')), true, 'removing a group must not delete local files');
     } finally {
       await second_server.close();
     }

@@ -232,8 +232,64 @@ export async function createOpenBuddyServer({
       const ids = Array.isArray(req.body?.order) ? req.body.order : null;
       if (!ids) throw new HttpError(400, '缺少排序数组 order');
       const projects = store.reorderProjects(ids);
-      publish('projects:reordered', { projects: projects.map((p) => ({ id: p.id, sortOrder: p.sortOrder })) });
-      res.json({ projects });
+      // Dragging groups is the manual-ordering gesture, so the mode must follow it — otherwise
+      // the sidebar would immediately re-sort the list back and the drag would look broken.
+      const settings = store.updateSidebarSettings({ groupSortMode: 'manual' });
+      publish('projects:reordered', {
+        projects: projects.map((p) => ({ id: p.id, sortOrder: p.sortOrder })),
+        settings,
+      });
+      res.json({ projects, settings });
+    }),
+  );
+
+  // Mixed pinned list (groups + tasks share one `pinOrder` sequence).
+  function pinnedPayload() {
+    return {
+      projects: store.state.projects
+        .filter((p) => p.pinned)
+        .map((p) => ({ id: p.id, pinned: true, pinOrder: p.pinOrder })),
+      sessions: store.state.sessions
+        .filter((s) => s.pinned)
+        .map((s) => ({ id: s.id, pinned: true, pinOrder: s.pinOrder })),
+    };
+  }
+
+  app.post(
+    '/api/projects/:id/pin',
+    asyncRoute(async (req, res) => {
+      const body = req.body || {};
+      if (body.pinned === undefined) throw new HttpError(400, '缺少 pinned 参数');
+      const project = store.setPinned('group', req.params.id, Boolean(body.pinned), body.beforeId || null);
+      const payload = pinnedPayload();
+      publish('project:updated', { project });
+      publish('pinned:changed', payload);
+      res.json({ project, ...payload });
+    }),
+  );
+
+  app.post(
+    '/api/sessions/:id/pin',
+    asyncRoute(async (req, res) => {
+      const body = req.body || {};
+      if (body.pinned === undefined) throw new HttpError(400, '缺少 pinned 参数');
+      const session = store.setPinned('task', req.params.id, Boolean(body.pinned), body.beforeId || null);
+      const payload = pinnedPayload();
+      publish('session:updated', { session: store.sessionMeta(session) });
+      publish('pinned:changed', payload);
+      res.json({ session: store.sessionMeta(session), ...payload });
+    }),
+  );
+
+  app.post(
+    '/api/pinned/reorder',
+    asyncRoute(async (req, res) => {
+      const keys = Array.isArray(req.body?.order) ? req.body.order : null;
+      if (!keys) throw new HttpError(400, '缺少排序数组 order');
+      store.reorderPinned(keys);
+      const payload = pinnedPayload();
+      publish('pinned:changed', payload);
+      res.json(payload);
     }),
   );
 
@@ -243,11 +299,12 @@ export async function createOpenBuddyServer({
       const project = store.getProject(req.params.id);
       if (!project) throw new HttpError(404, '分组不存在');
 
-      // Default stays "delete sessions" until the recent section ships; flipping this before the
-      // UI can display ungrouped tasks would make them invisible. See docs §4.6 / §9 阶段一.
-      const deleteSessions = req.body?.deleteSessions === undefined
-        ? req.query.deleteSessions !== 'false'
-        : Boolean(req.body.deleteSessions);
+      // WorkBuddy's default: removing a group keeps its tasks. They become ungrouped and show up
+      // in the "recent" section. Deleting the conversations is an explicit opt-in.
+      const deleteSessions =
+        req.body?.deleteSessions === undefined
+          ? req.query.deleteSessions === 'true'
+          : Boolean(req.body.deleteSessions);
 
       if (deleteSessions) {
         for (const session of store.state.sessions.filter((s) => s.projectId === project.id)) {

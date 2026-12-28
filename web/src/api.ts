@@ -71,7 +71,25 @@ export const api = {
     }),
 
   reorderProjects: (order: string[]) =>
-    request<{ projects: Project[] }>('/api/projects/reorder', {
+    request<{ projects: Project[]; settings: SidebarSettings }>('/api/projects/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ order }),
+    }),
+
+  pinProject: (id: string, pinned: boolean, beforeId: string | null = null) =>
+    request<{ project: Project }>(`/api/projects/${encodeURIComponent(id)}/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ pinned, beforeId }),
+    }),
+
+  pinSession: (id: string, pinned: boolean, beforeId: string | null = null) =>
+    request<{ session: SessionMeta }>(`/api/sessions/${encodeURIComponent(id)}/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ pinned, beforeId }),
+    }),
+
+  reorderPinned: (order: string[]) =>
+    request<{ projects: unknown[]; sessions: unknown[] }>('/api/pinned/reorder', {
       method: 'POST',
       body: JSON.stringify({ order }),
     }),

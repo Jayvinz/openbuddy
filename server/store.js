@@ -174,14 +174,91 @@ export class Store {
     return max + 1;
   }
 
-  #nextPinOrder() {
-    const values = this.state.projects
-      .filter((p) => p.pinned && Number.isFinite(p.pinOrder))
-      .map((p) => Number(p.pinOrder));
-    const sessionValues = this.state.sessions
-      .filter((s) => s.pinned && Number.isFinite(s.pinOrder))
-      .map((s) => Number(s.pinOrder));
-    return [...values, ...sessionValues].reduce((acc, n) => Math.max(acc, n), -1) + 1;
+  /**
+   * Every pinned item as one ordered list, because the pinned section mixes groups and tasks
+   * (docs §3.6). `kind` disambiguates identical ids across the two collections.
+   */
+  #pinnedOrder() {
+    return [
+      ...this.state.projects
+        .filter((p) => p.pinned)
+        .map((p) => ({ kind: 'group', id: p.id, pinOrder: Number.isFinite(p.pinOrder) ? Number(p.pinOrder) : null })),
+      ...this.state.sessions
+        .filter((s) => s.pinned)
+        .map((s) => ({ kind: 'task', id: s.id, pinOrder: Number.isFinite(s.pinOrder) ? Number(s.pinOrder) : null })),
+    ];
+  }
+
+  /**
+   * Re-number every pinned item to 0..n-1 in list order. Renumbering keeps the values dense,
+   * so later inserts never need to find a gap.
+   */
+  #applyPinnedOrder(order) {
+    order.forEach((entry, index) => {
+      const target = entry.kind === 'group' ? this.getProject(entry.id) : this.getSession(entry.id);
+      if (target) target.pinOrder = index;
+    });
+  }
+
+  #resolvePinnedTarget(kind, id) {
+    return kind === 'group' ? this.getProject(id) : this.getSession(id);
+  }
+
+  /**
+   * Pin or unpin a group/task.
+   *
+   * `beforeKey` is a `"group:<id>"` / `"task:<id>"` key from the client's current list; when
+   * given, the item is inserted right before it, otherwise it lands at the end. Appending is the
+   * common case, so a missing `beforeKey` is not an error.
+   */
+  setPinned(kind, id, pinned, beforeKey = null) {
+    const label = kind === 'group' ? '分组' : '任务';
+    const target = this.#resolvePinnedTarget(kind, id);
+    if (!target) throw new HttpError(404, `${label}不存在`);
+
+    const others = this.#pinnedOrder()
+      .filter((entry) => !(entry.kind === kind && entry.id === id))
+      .sort((a, b) => {
+        const av = a.pinOrder ?? Number.MAX_SAFE_INTEGER;
+        const bv = b.pinOrder ?? Number.MAX_SAFE_INTEGER;
+        return av !== bv ? av - bv : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+
+    if (!pinned) {
+      target.pinned = false;
+      target.pinOrder = null;
+      this.#applyPinnedOrder(others);
+      this.persist();
+      return target;
+    }
+
+    target.pinned = true;
+    const index = beforeKey ? others.findIndex((entry) => `${entry.kind}:${entry.id}` === beforeKey) : -1;
+    const next = [...others];
+    next.splice(index >= 0 ? index : next.length, 0, { kind, id, pinOrder: null });
+    this.#applyPinnedOrder(next);
+    this.persist();
+    return target;
+  }
+
+  /** Explicit reorder of the mixed pinned list; unknown entries are ignored. */
+  reorderPinned(keys = []) {
+    const current = this.#pinnedOrder();
+    const byKey = new Map(current.map((entry) => [`${entry.kind}:${entry.id}`, entry]));
+    const ordered = [];
+    for (const key of keys) {
+      const entry = byKey.get(String(key));
+      if (!entry) continue;
+      ordered.push(entry);
+      byKey.delete(String(key));
+    }
+    // Anything the client did not mention keeps its relative order at the end.
+    for (const entry of current) {
+      if (byKey.has(`${entry.kind}:${entry.id}`)) ordered.push(entry);
+    }
+    this.#applyPinnedOrder(ordered);
+    this.persist();
+    return ordered.map((entry, index) => ({ ...entry, pinOrder: index }));
   }
 
   createProject({ name, projectPath, folders } = {}) {
@@ -233,8 +310,9 @@ export class Store {
     }
 
     if (patch.pinned !== undefined) {
-      project.pinned = Boolean(patch.pinned);
-      project.pinOrder = project.pinned ? this.#nextPinOrder() : null;
+      // Route through setPinned so the mixed pinned list stays densely numbered; a raw flag
+      // assignment would give this group a pinOrder without renumbering its neighbours.
+      this.setPinned('group', project.id, Boolean(patch.pinned));
     }
 
     if (patch.sortOrder !== undefined && Number.isFinite(Number(patch.sortOrder))) {
@@ -426,8 +504,7 @@ export class Store {
       session.cwd = patch.cwd ? String(patch.cwd) : null;
     }
     if (patch.pinned !== undefined) {
-      session.pinned = Boolean(patch.pinned);
-      session.pinOrder = session.pinned ? this.#nextPinOrder() : null;
+      this.setPinned('task', session.id, Boolean(patch.pinned));
     }
     if (patch.projectId !== undefined) {
       this.#moveSessionToProject(session, patch.projectId);

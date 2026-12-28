@@ -359,6 +359,17 @@ WorkBuddy 的「最近」**不是**「全部任务」，而是「未归组的收
 
 **推论（必须在文档里写清，避免实现时扯皮）**：一条任务从「最近」拖进分组后，它会**从「最近」消失**，只在分组里出现。用户如果"找不到"某条任务，需要靠搜索或「关闭隐藏」找回。这是对齐 WorkBuddy 的既定行为，不做特殊处理。
 
+**置顶区与分组区必然重复，这是设计而非 bug**：置顶是一个**快捷入口**，不是第三份归属。因此：
+
+| 现象 | 是否符合预期 |
+| --- | --- |
+| 置顶的任务同时出现在「置顶」和它所属分组里 | ✅ 是。`hideOtherSectionsInRecent` 只约束「最近」，不约束分组区 |
+| 置顶的分组同时出现在「置顶」和「分组」里 | ✅ 是 |
+| 置顶区里的分组行**不展开任务列表** | ✅ 是。展开会让同一任务在一个滚动区里出现两次；点击该行应滚动到分组区里的真实位置 |
+| 取消置顶后条目从置顶区消失，分组区里的那份不受影响 | ✅ 是 |
+
+> 实现对应：`web/src/components/Sidebar.tsx` 的 `inPinned` 分支（分组行在置顶区固定为单行）；纯函数在 `web/src/sidebar-sections.ts` 的 `listPinned` / `listRecent`。
+
 ### 3.8 单元格展开（显示更多）
 
 - 分组默认显示前 **N** 条任务（默认 `N = 5`；WorkBuddy 的确切默认值未在 bundle 中直接读到，此处按侧栏 296px 宽度与单行 32px 的视觉密度取值，实施时以实机为准；决策点 C 已确认 N=5，见 §8）。
@@ -698,13 +709,14 @@ WorkBuddy 的 worktree 子系统非常庞大（清理器就带了「未提交/�
 | `GET` | `/api/state` | 返回 `projects`（含 `folders/pinned/pinOrder/sortOrder/lastActivityAt`）、`sessions`（含 `cwd/worktree/pinned/pinOrder/archivedAt`）、`settings.sidebar` |
 | `POST` | `/api/projects` * | body 支持 `folders?: {path, primary?}[]`；仅传 `path` 时等价于单文件夹（向后兼容）。仅第一个文件夹可自动创建 |
 | `PATCH` | `/api/projects/:id` * | body 支持 `name`、`folders`、`pinned`、`sortOrder` |
-| `DELETE` | `/api/projects/:id` * | body/query `deleteSessions`。**当前默认 `true`（级联删除）**，为阶段一第 5 项翻转前保持旧行为；`false` 时返回 `detachedSessionIds`，会话 `projectId → null` |
-| `POST` | `/api/projects/reorder` * | body `{ order: string[] }`（未列出的分组按原顺序依次排到末尾） |
-| `POST` | `/api/projects/:id/pin` * | body `{ pinned: boolean, beforeId?: string \| null }`，`beforeId` 为置顶区内目标位置 |
+| `DELETE` | `/api/projects/:id` * | body/query `deleteSessions`，**默认 `false`（保留任务）**。`false` 时会话 `projectId → null` 并返回 `detachedSessionIds`；`true` 才连同会话删除 |
+| `POST` | `/api/projects/reorder` * | body `{ order: string[] }`；同时把 `groupSortMode` 置为 `manual`（否则拖拽结果会被立即重排回去） |
+| `POST` | `/api/projects/:id/pin` * | body `{ pinned: boolean, beforeId?: string \| null }`，`beforeId` 形如 `"group:<id>"` / `"task:<id>"`，用于在混合置顶区精确定位 |
 | `GET` | `/api/projects/:id/validate` * | 返回每个关联文件夹是否存在，用于打开编辑器时标记「已失效」 |
 
-> 已实现：`GET /api/state`、`POST /api/projects`、`PATCH /api/projects/:id`、`DELETE /api/projects/:id`、`POST /api/projects/reorder`。
-> 未实现：`.../pin`（置顶暂走 `PATCH { pinned }`，`beforeId` 精确定位待混合置顶布局落地）、`.../validate`。
+> 已实现：`GET /api/state`、`POST /api/projects`、`PATCH /api/projects/:id`、`DELETE /api/projects/:id`、
+> `POST /api/projects/reorder`、`POST /api/projects/:id/pin`、`POST /api/sessions/:id/pin`、`POST /api/pinned/reorder`。
+> 未实现：`.../validate`（文件夹失效检测随分组编辑器一起做）。
 
 ### 7.2 会话
 
@@ -838,20 +850,19 @@ A、B、C、D 四项已于 2026-12-28 由产品确认，均采用推荐方案，
 
 ### 阶段一：结构对齐（P0，必须）
 
-> 状态：第 1 项与第 3 项的**数据层**已完成（`server/schema.js`、`server/store.js`、`server/runs.js`、
-> `web/src/types.ts`、`web/src/events.ts`），并带 9 项迁移测试。第 2、4、5、6、7 项待做。
+> 状态：第 1–3、5、7 项已完成，第 4、6 项部分完成（存储/接口就绪，UI 待补）。
 
 1. ✅ 数据模型 v2 + 迁移 + 备份 + 幂等。
-2. ⬜ 三分区布局：置顶 / 最近 / 分组。（当前仅有临时「最近」区兜底，防止未归组任务隐形）
+2. ✅ 三分区布局：置顶 / 最近 / 分组。分区可折叠、显示计数、分区头右键菜单项（排序/折叠全部）。
 3. ✅ 会话 `projectId` 可空；`PATCH /api/sessions/:id` 支持 `projectId`（含 `null`）。
-4. ⬜ 「移动到分组」选择器（含 `不选择分组` / `保存到新分组`）。
-5. ⬜ 移除分组语义改为**保留任务**（默认），提供「同时删除对话」勾选。
-   → 存储层已支持 `removeProject(id, {deleteSessions:false})` 与 `detachedSessionIds`；
-   **但 HTTP 默认值仍为 `true`**，必须等第 2 项（「最近」可见）落地后再翻转，否则任务会不可见。
-6. ⬜ 分组排序两模式 + `updatedAt` 模式改用 `lastActivityAt` + 手动排序切换引导。
-   → 存储层已有 `lastActivityAt` 与 `reorderProjects`。
-7. ⬜ 分组置顶（B1：含任务置顶与混合布局）。
-   → 存储层已有 `pinned` / `pinOrder`（分组与任务均有）。
+4. ⬜ 「移动到分组」选择器（含 `不选择分组` / `保存到新分组」）。
+   → `PATCH /api/sessions/:id { projectId }` 已支持，缺的是入口 UI。
+5. ✅ 移除分组语义改为**保留任务**（默认），勾选「同时删除对话」走 `deleteSessions: true`。
+6. ⚠️ 分组排序两模式 + `updatedAt` 模式改用 `lastActivityAt` + 手动排序切换引导。
+   → 已实现排序算法、模式切换、手动排序；**未做**「尝试拖拽时弹引导气泡」（因为拖拽本身还没做）。
+7. ⚠️ 分组置顶（B1：含任务置顶与混合布局）。
+   → 混合置顶列表、置顶/取消置顶、`pinOrder` 精确定位（`beforeId`）已完成；
+   **未做**置顶区内的拖拽调序（`POST /api/pinned/reorder` 已就绪）。
 
 **验收**：新建分组 → 在分组内建任务 → 移到另一分组 → 移出分组（回到最近）→ 移除分组（任务仍在最近）→ 手动排序并重开应用后顺序保持。
 

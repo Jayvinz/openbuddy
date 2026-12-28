@@ -788,25 +788,6 @@ kbd {
   flex: none;
 }
 
-/* "Recent" section: ungrouped tasks (projectId = null), e.g. after removing a group. */
-.recent-block {
-  margin-bottom: 6px;
-  padding-bottom: 6px;
-  border-bottom: 1px dashed rgba(26, 30, 27, 0.09);
-}
-
-.recent-main {
-  cursor: default;
-  gap: 8px;
-}
-
-.recent-label {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--ink-3);
-}
-
 .proj-action {
   width: 25px;
   height: 25px;
@@ -1006,6 +987,170 @@ kbd {
   background: var(--danger-soft);
   color: var(--danger);
   opacity: 1;
+}
+
+/* ---------- Three-section sidebar: pinned / recent / groups ---------- */
+
+.sidebar-section + .sidebar-section {
+  margin-top: 2px;
+}
+
+.sidebar-section-head.section-head {
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 12px 12px 4px;
+  letter-spacing: 0.06em;
+}
+
+.section-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+
+.section-chevron {
+  color: var(--ink-4);
+  opacity: 0;
+  flex: none;
+  transition: transform 0.16s ease, opacity 0.12s ease;
+}
+
+.section-head:hover .section-chevron,
+.section-head.is-collapsed .section-chevron,
+.section-head:focus-within .section-chevron {
+  opacity: 1;
+}
+
+.section-chevron.collapsed {
+  transform: rotate(-90deg);
+}
+
+/* A pinned group row is a shortcut, not a collapsible block: no chevron affordance. */
+.proj-chevron.is-hidden {
+  visibility: hidden;
+}
+
+.section-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-3);
+}
+
+.section-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  position: relative;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.section-head:hover .section-actions,
+.section-head:focus-within .section-actions,
+.section-actions:has(.is-on) {
+  opacity: 1;
+}
+
+.section-action {
+  width: 21px;
+  height: 21px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-4);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.section-action:hover {
+  background: rgba(26, 30, 27, 0.06);
+  color: var(--ink-2);
+}
+
+.section-action.is-on {
+  color: var(--ink-2);
+}
+
+.section-body {
+  padding: 0 0 2px;
+}
+
+.section-empty {
+  padding: 4px 14px 10px;
+  font-size: 11.5px;
+  color: var(--ink-4);
+}
+
+.section-menu {
+  top: 26px;
+  right: 0;
+  min-width: 176px;
+}
+
+.section-menu button.is-checked {
+  color: var(--ink);
+  font-weight: 640;
+}
+
+.check-slot {
+  display: inline-block;
+  width: 12px;
+  font-size: 11px;
+}
+
+/* A pinned group keeps the same row look but is separated from its twins below. */
+.project-block.in-pinned .project-name {
+  font-weight: 640;
+}
+
+.project-block.in-pinned {
+  margin-bottom: 2px;
+}
+
+.session-pin {
+  width: 22px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-4);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  flex: none;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.session-row:hover .session-pin,
+.session-row:focus-within .session-pin,
+.session-pin.is-pinned {
+  opacity: 0.85;
+}
+
+.session-pin.is-pinned {
+  color: var(--ink-2);
+}
+
+.session-pin:hover {
+  background: rgba(26, 30, 27, 0.06);
+  color: var(--ink);
+  opacity: 1;
+}
+
+.project-empty-hint.show-more {
+  color: var(--ink-3);
+  font-weight: 600;
 }
 
 .session-row.draft .session-title {
