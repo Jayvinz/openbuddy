@@ -4,7 +4,7 @@ import { api } from './api';
 import { applyEvent } from './events';
 import { errorMessage } from './format';
 import { resolveDrop, type DragPayload, type DropContext, type DropTarget } from './sidebar-drag';
-import type { AppState, Draft, GroupSortMode, PanelTab, PanelTabKind, Project, ServerEvent, Session, WorktreeStatus } from './types';
+import type { AppState, Draft, GroupSortMode, PanelTab, PanelTabKind, Project, SectionKey, ServerEvent, Session, WorktreeStatus } from './types';
 import {
   WORKTREE_CLEANUP_FAILED_TOAST,
   WORKTREE_FALLBACK_TOAST,
@@ -15,6 +15,8 @@ import {
 } from './worktree-rules';
 import { EMPTY_FILTER, type TaskFilterState } from './sidebar-filter';
 import { runBatchOperation, summarizeBatch, type BatchAction } from './sidebar-batch';
+import { isSameSectionOrder } from './sidebar-sections-order';
+import { isMaxSessionsError } from './max-sessions';
 import { batchConfirmCopy } from './components/BatchBar';
 import { ArchivedTasksModal } from './components/ArchivedTasksModal';
 import { BrandMark } from './components/BrandMark';
@@ -23,6 +25,7 @@ import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal 
 import { GroupEditorModal } from './components/GroupEditorModal';
 import { MoveToGroupModal } from './components/MoveToGroupModal';
 import { TaskSearchModal } from './components/TaskSearchModal';
+import { MaxSessionsDialog } from './components/MaxSessionsDialog';
 import { RightPanel } from './components/RightPanel';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
@@ -129,6 +132,8 @@ export default function App() {
   const [taskFilter, setTaskFilter] = useState<TaskFilterState>(EMPTY_FILTER);
   /** "已归档的任务" browser (docs §3.11); batch archive is only reversible through this. */
   const [archivedOpen, setArchivedOpen] = useState(false);
+  // Live-task ceiling dialog (docs §3.15). Opened by the server's refusal, closed by 「知道了」.
+  const [maxSessionsOpen, setMaxSessionsOpen] = useState(false);
   /** Draft-time Worktree probe result for the group's primary folder (docs §6.4). */
   const [worktreeProbe, setWorktreeProbe] = useState<{
     cwd: string;
@@ -622,6 +627,42 @@ export default function App() {
     }
   };
 
+  /**
+   * Persist a section-header drag (docs §3.14).
+   *
+   * The new order is applied optimistically *before* the request: a header that snaps back for
+   * 200ms and then jumps reads as a failed drag. On error the previous order is restored, so the
+   * UI never claims a state the server rejected.
+   */
+  const handleSetSectionOrder = async (order: SectionKey[]) => {
+    const previous = state?.settings.sidebar.sectionOrder ?? null;
+    if (previous && isSameSectionOrder(order, previous)) return;
+    setState((prev) =>
+      prev
+        ? applyEvent(prev, {
+            type: 'settings:updated',
+            settings: { ...prev.settings, sidebar: { ...prev.settings.sidebar, sectionOrder: order } },
+          })
+        : prev,
+    );
+    try {
+      const res = await api.updateSettings({ sidebar: { sectionOrder: order } });
+      setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
+    } catch (error) {
+      if (previous) {
+        setState((prev) =>
+          prev
+            ? applyEvent(prev, {
+                type: 'settings:updated',
+                settings: { ...prev.settings, sidebar: { ...prev.settings.sidebar, sectionOrder: previous } },
+              })
+            : prev,
+        );
+      }
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
   // ---------- drag & drop (docs §3.3–3.6) ----------
   /**
    * Single entry point for every drag gesture. The *decision* lives in
@@ -1056,6 +1097,10 @@ export default function App() {
     } catch (error) {
       if (createdId) {
         pushToast(`会话已创建，但发送失败：${errorMessage(error)}`, 'error');
+      } else if (isMaxSessionsError(errorMessage(error))) {
+        // The server refused before creating anything, so this is not an error toast: WorkBuddy
+        // shows a dialog that names the way out (docs §3.15).
+        setMaxSessionsOpen(true);
       } else {
         pushToast(errorMessage(error), 'error');
       }
@@ -1177,6 +1222,7 @@ export default function App() {
         onTogglePinSession={(session) => void handleTogglePinSession(session)}
         onSetGroupSortMode={(mode) => void handleSetGroupSortMode(mode)}
         onSetHideOtherInRecent={(hidden) => void handleSetHideOtherInRecent(hidden)}
+        onSetSectionOrder={(order) => void handleSetSectionOrder(order)}
         onDrop={(payload, target, ctx) => void handleSidebarDrop(payload, target, ctx)}
       />
       {sidebarOpen ? <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} aria-hidden="true" /> : null}
@@ -1344,6 +1390,7 @@ export default function App() {
         onRestore={(session) => void handleRestoreSession(session)}
         onDelete={handleDeleteArchived}
       />
+      <MaxSessionsDialog open={maxSessionsOpen} onClose={() => setMaxSessionsOpen(false)} />
       <ConfirmDialog
         open={Boolean(confirm)}
         title={confirm?.title || ''}

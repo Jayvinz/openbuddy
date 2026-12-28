@@ -432,6 +432,17 @@ export class Store {
     return [...this.state.sessions].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   }
 
+  /**
+   * Sessions that count against the live-task ceiling (docs §3.15).
+   *
+   * Archived sessions are excluded on purpose: archive is the documented escape hatch the limit
+   * dialog itself recommends, so counting them would leave the user with *no* way out short of
+   * permanent deletion.
+   */
+  countActiveSessions() {
+    return this.state.sessions.filter((session) => !session.archivedAt).length;
+  }
+
   getSession(id) {
     return this.state.sessions.find((s) => s.id === id) || null;
   }

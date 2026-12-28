@@ -7040,3 +7040,71 @@ body.rp-resizing {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ==========================================================================
+   Section reordering (docs §3.14)
+
+   Only `recent` / `groups` get a handle; `pinned` stays on top by construction,
+   so offering it a handle would promise something that cannot happen.
+   ========================================================================== */
+
+.sidebar-section-head.section-head {
+  position: relative;
+}
+
+/* The handle is invisible until hover: three permanent grips in a 3-section
+   sidebar is visual noise for an action most sessions never use. */
+.section-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 12px;
+  height: 16px;
+  margin-right: -2px;
+  color: var(--text-muted);
+  cursor: grab;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.section-head:hover .section-drag-handle,
+.section-head:focus-within .section-drag-handle,
+.section-head.is-section-dragging .section-drag-handle {
+  opacity: 0.75;
+}
+
+.section-drag-handle:hover {
+  opacity: 1;
+}
+
+.section-drag-handle:active {
+  cursor: grabbing;
+}
+
+.section-head.is-section-dragging {
+  opacity: 0.45;
+}
+
+/* A moved handle must not carry its own ghost image of the whole header. */
+.section-head.is-section-dragging .section-toggle {
+  pointer-events: none;
+}
+
+.section-drop-line {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.section-drop-line.is-before {
+  top: -1px;
+}
+
+.section-drop-line.is-after {
+  bottom: -1px;
+}

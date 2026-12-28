@@ -107,6 +107,19 @@ test('schema helpers: name width, truncation, validation, folders, sidebar', () 
   assert.equal(custom.groupSortMode, 'manual');
   assert.deepEqual(custom.sectionOrder, ['pinned', 'recent', 'groups']);
   assert.equal(normalizeSidebar({ groupSortMode: 'nope' }).groupSortMode, 'updatedAt');
+
+  // `pinned` is not reorderable (docs §3.14): a stored value that tries to move it is corrected,
+  // because the sidebar renders this array in order and would otherwise move the pinned section.
+  assert.deepEqual(normalizeSidebar({ sectionOrder: ['groups', 'pinned', 'recent'] }).sectionOrder, [
+    'pinned',
+    'groups',
+    'recent',
+  ]);
+  assert.deepEqual(normalizeSidebar({ sectionOrder: ['recent', 'groups'] }).sectionOrder, [
+    'pinned',
+    'recent',
+    'groups',
+  ]);
 });
 
 test('migration v1 -> v2: lossless, order-preserving, backed up, idempotent', () => {
@@ -401,7 +414,8 @@ test('pure migration is deterministic for an already-v2 state', () => {
   assert.equal(v2.state.projects[0].pinned, true);
   assert.equal(v2.state.projects[0].pinOrder, 2);
   assert.equal(v2.state.settings.sidebar.groupSortMode, 'manual');
-  assert.deepEqual(v2.state.settings.sidebar.sectionOrder, ['groups', 'pinned', 'recent']);
+  // `pinned` is not reorderable (docs §3.14); the other two keep their stored relative order.
+  assert.deepEqual(v2.state.settings.sidebar.sectionOrder, ['pinned', 'groups', 'recent']);
   assert.equal(v2.state.sessions[0].cwd, '/tmp/one');
 
   // Same input twice -> identical output.

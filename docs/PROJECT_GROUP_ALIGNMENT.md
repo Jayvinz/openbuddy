@@ -73,7 +73,7 @@ OpenBuddy 现在实现的是「**项目 = 一个本地目录，会话挂在其�
 | 23 | 折叠状态持久化 | 不持久化（仅会话内） | 不持久化 | ✅ 已对齐 |
 | 24 | 分组名称校验 | 完整编辑器：32 宽度单位 + 区分大小写去重；快速重命名：255 字符 + 非法字符 + 保留名 + 同级重名 | 空值校验 + 60 字符截断 + 同目录去重 | **P1** |
 | 25 | 任务数量显示 | 分组行显示任务总数（不受展开条数影响） | 显示会话数 | ✅ 基本对齐 |
-| 26 | 会话数量上限 | 有上限提示「会话数量已达上限」，引导归档或删除 | 无 | **P2** |
+| 26 | 会话数量上限 | 有上限提示「会话数量已达上限」，引导归档或删除 | 无 | **P2**（注意：WorkBuddy 只发布了弹窗，无触发点与上限值，见 §3.15） |
 | 27 | **Worktree：随任务创建** | 分组点 `+` 后，输入框工具栏可开「本次使用 Worktree」，选基线分支，发送时创建独立工作区；失败自动回退为普通任务 | 无。会话 `cwd` 恒等于项目目录 | **P0** |
 | 28 | **Worktree：命名规则** | 目录 `<分支slug>-<8位hex>`，分支 `workbuddy/<dirName>`，根目录 `~/WorkBuddy/Worktrees/<仓库名>/` | 无 | **P0** |
 | 29 | **Worktree：任务归属** | worktree 任务通过 `sourceCwd` 映射仍归原分组，不掉进「最近」 | 无 | **P0** |
@@ -118,7 +118,8 @@ OpenBuddy 现在实现的是「**项目 = 一个本地目录，会话挂在其�
     "sidebar": {
       "groupSortMode": "updatedAt",      // updatedAt | manual，默认 updatedAt
       "hideOtherSectionsInRecent": true, // 对齐 WorkBuddy 默认值
-      "sectionOrder": ["recent", "groups"]
+      // 只存可重排的两个分区；`pinned` 由 normalizeSidebar 每次强制前置（§3.14）
+      "sectionOrder": ["pinned", "recent", "groups"]
     }
   },
 
@@ -235,7 +236,8 @@ OpenBuddy 现在实现的是「**项目 = 一个本地目录，会话挂在其�
 └─────────────────────────────────┘
 ```
 
-**分区顺序**：`置顶` → `最近` → `分组`，与 WorkBuddy `pinnedRecentSpaces` 一致，且可拖动分区头调整顺序（P2）。
+**分区顺序**：`置顶` → `最近` → `分组`。`置顶` 固定在顶部、不可拖动；`最近` 与 `分组` 可拖动分区头互换
+（WorkBuddy 的 `sectionOrder` 只包含 `tasks` / `space` 两项，`pinned` 不在其中，详见 §3.14）。
 
 ### 3.2 分区头规格
 
@@ -685,6 +687,104 @@ OpenBuddy 也没有任何审批流（`web/src` 与 `server` 全局搜 `待确认
 **不复刻**：分支行（`TaskHoverBranchRows`，WorkBuddy 每次悬停都调 git `getCurrentBranch`）、
 「复制分支名」按钮、导入来源药丸（`settings.dataImport.fromSource`）、企业微信来源行、
 工作模式药丸、云电脑 / 远程设备。
+
+---
+
+### 3.14 分区顺序拖拽
+
+WorkBuddy 侧栏是**三个分区头 + 可重排其中两个**。真实规则来自主进程与渲染进程两处，必须同时看：
+
+```js
+// main/server.js
+function isSidebarSectionId(e){ return e === 'tasks' || e === 'space' }
+function normalizeSectionOrder(e){ /* 只保留已知键、去重、再补齐缺失 */ }
+
+// renderer
+var WQ = Object.freeze(['tasks','space']);              // DEFAULT_SIDEBAR_SECTION_ORDER
+function isMainSectionId(i){ return i === 'tasks' || i === 'space' }
+function isFlatSectionReorderable(i){ return i.type === 'section-header' && isMainSectionId(i.section) }
+```
+
+`makeSectionHeader` 只有三个来源（`pinned` / `tasks` / `space`），但 `pinned` **永远不进 `sectionOrder`**
+——它靠「不在可重排集合里」保持在顶部，而不是靠一条额外规则去挡住它。
+
+**OpenBuddy 的映射**：`tasks → recent`、`space → groups`、`pinned → pinned`。
+照抄源码的键名是错的（这些键在这里不存在）；照抄**规则**得到的行为与 WorkBuddy 一致。
+
+| 项 | WorkBuddy | OpenBuddy 实现 |
+|---|---|---|
+| 可拖分区 | `tasks`、`space` | `recent`、`groups` |
+| 固定分区 | `pinned`（不在 order 数组内） | `pinned`（`normalizeSectionOrder` 每次强制前置） |
+| 拖动手柄 | 分区头上按住拖动 | 同左；手柄 `opacity: 0`，hover / 聚焦 / 拖动中才显形 |
+| 落点判定 | `dropPosition`：头的中线上下 | 同左（WorkBuddy 用修正偏移带，因其列表仍含被拖项；此处先把头从列表移除，取中线等价） |
+| 重排算法 | `moveMainSection`：先摘出再 splice | `moveSection` / `reorderOnDrop` 同一顺序 |
+| 越界键 | `normalizeMainSectionOrder` 丢弃未知键并补齐缺失 | 同左；`'bogus'`、重复键、`null` 全部被丢弃 |
+| 落点指示 | 2px 插入线贴在被悬停头的上/下缘 | `.section-drop-line.is-before / .is-after` |
+| 持久化位置 | **服务端** `preferences.set('tasklist','sectionOrder',…)` | 服务端 `settings.sidebar.sectionOrder` |
+| 折叠状态 | `localStorage`（`wb:conversation-list:expanded-state`） | `localStorage` 同左（顺序跟账号、展开跟设备） |
+| 写入优化 | 与当前值相同则不发请求 | `isSameSectionOrder` 先比，相同直接 return |
+| 拖拽中 | 源分区头半透明 | `.is-section-dragging { opacity: .45 }` |
+
+**写入策略**：先本地乐观更新再发请求；失败回滚到上一个顺序并 toast。
+不这样做的后果是分区头会先弹回原位再跳过去，读起来像拖拽失败。
+
+**不复刻**：`mainSectionOrder` 的 localStorage 镜像（WorkBuddy 同时存 localStorage 和 preferences，
+是为离线可用；此处只保留服务端一份，避免两份状态互相打架）、
+跨账号切换时的 `setExpandedStateAccountKey` 分键。
+
+---
+
+### 3.15 会话数量上限提示
+
+**这是一个必须先讲清楚的发现**：WorkBuddy 5.14.1 **只发布了弹窗，没有任何触发点，也没有上限数值**。
+
+证据（全量 asar 扫描，非抽样）：
+
+| 检索 | 命中 | 结论 |
+|---|---|---|
+| `openMaxSessionsDialog` | 3 处 | 定义（`ConversationSessionDomain`）、解构、传入 `useConversationSessionActionsValue`，**无任何调用** |
+| `SessionMaxSessionsDialog` | 2 处 | 均为组件定义文件自身 |
+| `conversation.maxSessions.dialog.*` | 11 个语言包各 2 条 + 组件文件 | 只有文案与 UI，无业务侧引用 |
+| `main/server.js` 中 `maxSessions` | 6 处 | 全部是 SSE 代理会话淘汰、realtime session TTL、`maxSessionsPerRun` 回填，**与任务数无关** |
+| 上限常量（`MAX_SESSIONS` / `maxConversation*` / `sessionQuota` 等） | 0 | 不存在 |
+
+真实弹窗（`session-max-sessions-dialog-Wjqy7oAW.js`）：
+
+```jsx
+<Dialog visible title={t('conversation.maxSessions.dialog.title')}
+        content={t('conversation.maxSessions.dialog.content')}
+        confirmText={t('common.gotIt')} onConfirm={close} onClose={close} />
+```
+
+| 项 | 值 | 来源 |
+|---|---|---|
+| 标题 | 会话数量已达上限 | `conversation.maxSessions.dialog.title` |
+| 正文 | 您已达到最大会话数量限制，请先归档或删除一些会话后再创建新会话。 | `conversation.maxSessions.dialog.content` |
+| 按钮 | **只有「知道了」**（`common.gotIt`） | 源码 `confirmText` |
+| 关闭行为 | 确认与关闭是**同一个回调**，Esc / ✕ / 按钮完全等价 | 源码 `onConfirm={t} onClose={t}` |
+| 宽度 | 420px | 单段文案 + 单按钮，520px 会显得空 |
+| 数值 | **文案里不出现任何数字** | 原文如此 |
+
+**两处容易写错的地方**：
+
+1. **不能加「取消」**。WorkBuddy 只有一个按钮，因为服务端已经拒绝、没有任何东西可取消；
+   加一个取消按钮会暗示「创建被中止、可以重试」。
+2. **不能把上限数字写进文案**。原文字面不提数值，加了就偏离。
+
+**OpenBuddy 的适配（有意偏离，已明确标注）**：上限值 `MAX_SESSIONS` 是**本项目自有选择**（500），
+不是从 WorkBuddy 抄来的——那个数值在这个版本里根本不存在。
+
+| 项 | 实现 |
+|---|---|
+| 默认上限 | `MAX_SESSIONS = 500`（`server/schema.js`） |
+| 覆盖方式 | `OPENBUDDY_MAX_SESSIONS` 环境变量（仅接受正整数，否则回落默认）——用于端到端验证，不必真造 500 条 |
+| 计数口径 | **排除已归档**（`store.countActiveSessions()`）。归档正是弹窗推荐的出路，计入归档等于「无解」 |
+| 拦截位置 | `POST /api/sessions` 最前，`409` + 正文文案 |
+| 客户端判定 | `isMaxSessionsError()` 按**完整句子**匹配，不按状态码——409 同时被「内核不可用」和「worktree 上限」占用 |
+| 呈现 | 弹窗而非 toast；创建失败时**草稿保留**在输入框 |
+
+**为什么选 500**：这个护栏的目的是防止脚本把 `openbuddy.json` 撑爆，不是让正常使用感到被限制；
+500 远高于任何手工维护的侧栏规模。
 
 ---
 
@@ -1178,7 +1278,8 @@ A、B、C、D 四项已于 2026-12-28 由产品确认，均采用推荐方案，
 
 ### 阶段一：结构对齐（P0，必须）
 
-> 状态：**阶段一、二、三全部完成；阶段四进行中（筛选、批量操作、状态聚合小旗标已完成）**；剩余 §11 明确不复刻的部分与阶段四其余项。
+> 状态：**阶段一、二、三、四全部完成**（筛选、批量操作、状态聚合小旗标、悬停卡、分区顺序拖拽、
+> 会话数量上限提示）；剩余 §11 明确不复刻的部分。
 
 1. ✅ 数据模型 v2 + 迁移 + 备份 + 幂等。
 2. ✅ 三分区布局：置顶 / 最近 / 分组。分区可折叠、显示计数、分区头右键菜单项（排序/折叠全部）。
@@ -1259,8 +1360,19 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
    「`taskHoverCard.workspace` 是死键」「绝对时间而非相对时间」等易错点。
    浏览器实测：卡片内容 `新会话 / 本地电脑 / Worktree 清理测试组 / 更新于 22:20`，宽度 272px，
    移出即消失，切换行显示各自分组名。
-6. ⬜ 分区顺序拖拽。
-7. ⬜ 会话数量上限提示。
+6. ✅ 分区顺序拖拽。见 §3.14。
+   判定抽到 `web/src/sidebar-sections-order.ts`，14 个单测覆盖「`pinned` 不在可重排集合」
+   「未知键丢弃并补齐缺失」「先摘出再 splice」「中线上/下半段落点」「越界移动是 no-op」。
+   浏览器实测（Playwright + 真实鼠标拖拽）：`置顶/最近/分组` → 拖 `分组` 到 `最近` 上半段
+   → `置顶/分组/最近`，服务端持久化为 `["pinned","groups","recent"]`；反向拖回同样生效；
+   刷新后顺序保持；`置顶` 无拖动手柄。
+7. ✅ 会话数量上限提示。见 §3.15。
+   **重要发现**：WorkBuddy 5.14.1 只发布了弹窗文案与组件，`openMaxSessionsDialog` 全量 asar
+   仅 3 处（定义/解构/传参）且**无任何调用**，也不存在任何上限常量——数值不可复刻。
+   因此文案逐字移植、上限值为本项目自有选择（500，可用 `OPENBUDDY_MAX_SESSIONS` 覆盖）。
+   接口实测：满额时 `POST /api/sessions` 返回 409 且正文与弹窗文案完全一致；归档 1 条后
+   创建成功（201）。UI 实测：409 时出现弹窗而非 toast，标题/正文/按钮逐字一致，仅一个
+   「知道了」，关闭后草稿保留在输入框。
 8. ⬜ worktree 批量清理向导（§6.8 已明确首版不做）。
 
 **验证环境备注**：进度条与取消的中途态需要「慢批量」才能观察。实测用一个**只给
@@ -1437,6 +1549,32 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
 - [x] 旗标统计基于分组**全部**任务，不受筛选影响（筛选隐藏了失败行也仍显示失败旗标）。
 - [ ] 「未读」旗标（OpenBuddy 无未读概念，见 §3.12.7）。
 - [ ] `failedSeenIds` 的持久化与「已读即不再提示」（参数已就绪，UI 未接入）。
+
+### 分区顺序拖拽
+- [x] `置顶` **没有**拖动手柄；`最近` / `分组` 各有一个（hover / 聚焦 / 拖动中才显形）。
+- [x] 拖动时源分区头半透明，目标头上/下缘出现 2px 插入线。
+- [x] 拖到目标头上半段 → 插到它前面；下半段 → 插到它后面。
+- [x] 拖拽后顺序立即生效，并持久化到服务端 `settings.sidebar.sectionOrder`。
+- [x] 刷新页面后顺序保持。
+- [x] 服务端只保存可重排的 `recent` / `groups`，`pinned` 每次由 `normalizeSectionOrder` 强制前置
+      （持久化的值无法把置顶挪走）。
+- [x] 损坏值（未知键、重复键、`null`）被丢弃而不是合并，缺失分区自动补齐，不会有分区消失。
+- [x] 拖动 `置顶`、拖到 `置顶` 上、拖到自己身上均为 no-op，不发请求。
+- [x] 顺序与当前一致时不发请求（`isSameSectionOrder` 预判）。
+- [x] 写入失败时回滚到上一个顺序并 toast。
+- [ ] 移动端触摸拖拽（原生 HTML5 DnD 不支持触摸，桌面端已覆盖）。
+
+### 会话数量上限提示
+- [x] 达到上限时 `POST /api/sessions` 返回 409，正文为
+      `您已达到最大会话数量限制，请先归档或删除一些会话后再创建新会话。`
+- [x] 客户端识别该文案后**弹窗**而非 toast；标题、正文、按钮与 `conversation.maxSessions.dialog.*`
+      逐字一致。
+- [x] 弹窗**只有一个**「知道了」按钮；Esc、✕、按钮三者行为等价。
+- [x] 关闭弹窗后已输入的草稿仍保留在输入框。
+- [x] 计数**排除已归档**任务；归档一条后即可继续创建（实测 409 → 归档 → 201）。
+- [x] 其它 409（worktree 上限、内核不可用）仍走 toast，不会被误判为会话上限。
+- [x] 上限值可用 `OPENBUDDY_MAX_SESSIONS` 覆盖（仅接受正整数），用于验证。
+- [ ] 「上限值本身」无法与 WorkBuddy 对齐：该版本不存在任何上限常量，弹窗也没有调用点（见 §3.15）。
 
 ### 兼容
 - [ ] v1 数据升级后，分组顺序与升级前视觉一致，且没有任务掉进「最近」。

@@ -9,6 +9,7 @@ import {
   Filter,
   FolderPlus,
   GitBranch,
+  GripVertical,
   ListChecks,
   Loader2,
   MessageSquarePlus,
@@ -46,6 +47,12 @@ import {
 import { TaskFilterMenu } from './TaskFilterMenu';
 import { BatchBar } from './BatchBar';
 import { edgePosition, pinnedKey, type DragPayload, type DropContext, type DropTarget } from '../sidebar-drag';
+import {
+  dropPosition,
+  isReorderableSection,
+  isSameSectionOrder,
+  reorderOnDrop,
+} from '../sidebar-sections-order';
 
 /** Groups show a bounded slice first; the rest sits behind "显示更多" (docs §3.8). */
 const GROUP_PREVIEW_COUNT = 5;
@@ -81,6 +88,8 @@ interface SidebarProps {
   onTogglePinSession: (session: Session) => void;
   onSetGroupSortMode: (mode: GroupSortMode) => void;
   onSetHideOtherInRecent: (hidden: boolean) => void;
+  /** Persists the section permutation after a header drag (docs §3.14). */
+  onSetSectionOrder: (order: SectionKey[]) => void;
   onDrop: (payload: DragPayload, target: DropTarget, ctx: DropContext) => void;
   /** Archived tasks; shown behind the 已归档 entry so batch archive stays reversible. */
   archivedCount: number;
@@ -117,6 +126,7 @@ export function Sidebar({
   onTogglePinSession,
   onSetGroupSortMode,
   onSetHideOtherInRecent,
+  onSetSectionOrder,
   onDrop,
   archivedCount,
   onOpenArchived,
@@ -132,6 +142,9 @@ export function Sidebar({
   // Drag state. `drag` drives the "lifted" styling, `dropTarget` drives the 2px indicator.
   const [drag, setDrag] = useState<DragPayload | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
+  // Section-header reorder (docs §3.14): a separate gesture from task/group dragging.
+  const [sectionDrag, setSectionDrag] = useState<SectionKey | null>(null);
+  const [sectionDrop, setSectionDrop] = useState<{ key: SectionKey; position: 'before' | 'after' } | null>(null);
   // A native drag only fires `dragstart` after a few pixels of movement; without this the plain
   // mousedown-then-click on a row would look like a drag to any handler that reads `drag` early.
   const dragRef = useRef<DragPayload | null>(null);
@@ -360,6 +373,57 @@ export function Sidebar({
     finishDrag();
     if (!payload) return;
     onDrop(payload, target, dropContext(payload));
+  };
+
+  /**
+   * Section-header drag (docs §3.14). Kept separate from `dragRef`/`dropTarget`: those describe
+   * "a task or group is moving to a new home", and reusing them would make every task drop zone
+   * below think a section was being dropped on it.
+   *
+   * `sectionDrop` is the *hovered* header plus which half of it the pointer is over, so the
+   * 2px indicator can be drawn on the correct edge.
+   */
+  const sectionDragRef = useRef<SectionKey | null>(null);
+  const startSectionDrag = (key: SectionKey) => (event: React.DragEvent) => {
+    if (!isReorderableSection(key)) return;
+    event.stopPropagation();
+    sectionDragRef.current = key;
+    setSectionDrag(key);
+    event.dataTransfer.setData('text/plain', `section:${key}`);
+    event.dataTransfer.effectAllowed = 'move';
+  };
+  const finishSectionDrag = () => {
+    sectionDragRef.current = null;
+    setSectionDrag(null);
+    setSectionDrop(null);
+  };
+
+  const sectionHeaderDropProps = (key: SectionKey) => {
+    if (!isReorderableSection(key)) return {};
+    const dragged = sectionDragRef.current;
+    return {
+      onDragOver: (event: React.DragEvent) => {
+        if (!sectionDragRef.current || sectionDragRef.current === key) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        const rect = event.currentTarget.getBoundingClientRect();
+        setSectionDrop({ key, position: dropPosition(event.clientY, { top: rect.top, bottom: rect.bottom }) });
+      },
+      onDragLeave: (event: React.DragEvent) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        setSectionDrop((prev) => (prev?.key === key ? null : prev));
+      },
+      onDrop: (event: React.DragEvent) => {
+        const source = sectionDragRef.current;
+        if (!source || source === key) return;
+        event.preventDefault();
+        const rect = event.currentTarget.getBoundingClientRect();
+        const position = dropPosition(event.clientY, { top: rect.top, bottom: rect.bottom });
+        finishSectionDrag();
+        const next = reorderOnDrop(sidebar.sectionOrder, source, key, position);
+        if (!isSameSectionOrder(next, sidebar.sectionOrder)) onSetSectionOrder(next);
+      },
+    };
   };
 
   /**
@@ -921,9 +985,40 @@ export function Sidebar({
     const meta = SECTION_META[key];
     const isCollapsed = Boolean(collapsedSections[key]);
     const count = key === 'pinned' ? pinnedEntries.length : key === 'recent' ? recentTasks.length : projects.length;
+    // Only `recent` / `groups` can trade places; `pinned` stays on top by construction (§3.14).
+    const reorderable = isReorderableSection(key);
+    const dropHere = sectionDrop?.key === key ? sectionDrop.position : null;
 
     return (
-      <div className={`sidebar-section-head section-head ${isCollapsed ? 'is-collapsed' : ''}`}>
+      <div
+        className={[
+          'sidebar-section-head',
+          'section-head',
+          isCollapsed ? 'is-collapsed' : '',
+          reorderable ? 'is-reorderable' : '',
+          sectionDrag === key ? 'is-section-dragging' : '',
+          dropHere ? `section-drop-${dropHere}` : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      >
+        {/* The indicator sits on the header itself so it tracks the insertion edge exactly. */}
+        {dropHere ? <span className={`section-drop-line is-${dropHere}`} aria-hidden="true" /> : null}
+        {reorderable ? (
+          <span
+            className="section-drag-handle"
+            draggable
+            role="button"
+            tabIndex={-1}
+            title="拖动调整分区顺序"
+            aria-label={`拖动调整${meta.title}分区顺序`}
+            onDragStart={startSectionDrag(key)}
+            onDragEnd={finishSectionDrag}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <GripVertical size={12} />
+          </span>
+        ) : null}
         <button
           type="button"
           className="section-toggle"
@@ -1048,6 +1143,10 @@ export function Sidebar({
    * re-ordering impossible.
    */
   const sectionDropProps = (key: SectionKey) => {
+    // A section header being dragged is its own gesture (docs §3.14): it must not also be read
+    // as "drop a task into this section". Bail before any task-zone logic runs.
+    if (sectionDrag) return sectionHeaderDropProps(key);
+
     // The groups section is not a drop zone at all: dropping a task in the gap between two
     // groups has no meaningful destination, and treating it as "pin" would be a surprise.
     if (key === 'groups') return {};

@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Store } from './store.js';
-import { MAX_FOLDERS, folderKey, isInFlightStatus, primaryFolderPath } from './schema.js';
+import { MAX_FOLDERS, MAX_SESSIONS, folderKey, isInFlightStatus, primaryFolderPath } from './schema.js';
 import { RunManager } from './runs.js';
 import { HttpError, nowIso } from './util.js';
 import { getAdapter, pickDefaultHarness, probeAll } from './harnesses/index.js';
@@ -28,6 +28,14 @@ import {
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const APP_VERSION = '0.1.0';
+
+/**
+ * Message for the live-task ceiling (docs §3.15). Verbatim from
+ * `conversation.maxSessions.dialog.content`, so the client can recognise it and show the real
+ * dialog instead of a toast.
+ */
+export const MAX_SESSIONS_MESSAGE =
+  '您已达到最大会话数量限制，请先归档或删除一些会话后再创建新会话。';
 
 function normalizeModel(value) {
   const model = String(value ?? '').trim();
@@ -371,6 +379,12 @@ export async function createOpenBuddyServer({
     '/api/sessions',
     asyncRoute(async (req, res) => {
       const body = req.body || {};
+      // Hard ceiling on live tasks (docs §3.15). Archived tasks do not count: archive exists
+      // precisely so a full sidebar can be reduced without losing history, and counting archived
+      // rows would make the dialog impossible to clear except by permanent deletion.
+      if (store.countActiveSessions() >= MAX_SESSIONS) {
+        throw new HttpError(409, MAX_SESSIONS_MESSAGE);
+      }
       // `projectId: null` is valid: ungrouped tasks live in the "recent" section.
       const projectId = body.projectId ? String(body.projectId) : null;
       const project = projectId ? store.getProject(projectId) : null;

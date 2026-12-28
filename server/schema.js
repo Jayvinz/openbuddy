@@ -30,6 +30,27 @@ export const MIN_WORKTREE_LIMIT = 1;
 export const MAX_WORKTREE_LIMIT = 200;
 
 /**
+ * Live-task ceiling (docs §3.15).
+ *
+ * WorkBuddy 5.14.1 ships the *dialog* (`conversation.maxSessions.dialog.*`, one 「知道了」 button)
+ * but no visible trigger and no ceiling constant anywhere in the bundle — `openMaxSessionsDialog`
+ * is defined, passed down through `useConversationSessionActionsValue`, and never called. The
+ * value is almost certainly server-side or feature-flagged off; either way it is **not**
+ * recoverable from this build, so the number below is OpenBuddy's own choice, not a copy.
+ *
+ * 500 is deliberately far above any realistic hand-made sidebar: the guard exists to stop a
+ * runaway script from ballooning `openbuddy.json`, not to make ordinary use feel constrained.
+ * Archived tasks are excluded from the count (see the create route).
+ *
+ * `OPENBUDDY_MAX_SESSIONS` overrides it so the ceiling can be exercised end to end without
+ * planting hundreds of rows; only a positive integer is honoured, anything else keeps the default.
+ */
+export const MAX_SESSIONS = (() => {
+  const raw = Number.parseInt(process.env.OPENBUDDY_MAX_SESSIONS ?? '', 10);
+  return Number.isInteger(raw) && raw > 0 ? raw : 500;
+})();
+
+/**
  * Session lifecycle status (docs §3.10). This is the data source for the status filter, so the
  * values must stay aligned with the filter's buckets in `web/src/sidebar-filter.ts`.
  *
@@ -250,13 +271,20 @@ export function normalizeSidebar(raw) {
   for (const key of order) if (!deduped.includes(key)) deduped.push(key);
   for (const key of SECTION_KEYS) if (!deduped.includes(key)) deduped.push(key);
 
+  /**
+   * `pinned` is not reorderable (docs §3.14), and the sidebar renders this array as-is, so the
+   * invariant has to be enforced *here* — the client normalizes its own writes, but a hand-edited
+   * state file or a stale client must not be able to drop the pinned section into the middle.
+   */
+  const pinnedFirst = ['pinned', ...deduped.filter((key) => key !== 'pinned')];
+
   return {
     groupSortMode: input.groupSortMode === 'manual' ? 'manual' : defaults.groupSortMode,
     hideOtherSectionsInRecent:
       typeof input.hideOtherSectionsInRecent === 'boolean'
         ? input.hideOtherSectionsInRecent
         : defaults.hideOtherSectionsInRecent,
-    sectionOrder: deduped,
+    sectionOrder: pinnedFirst,
   };
 }
 
