@@ -46,6 +46,23 @@ export function checkGroupName(raw: string, siblings: { id: string; name: string
   return { valid: true, message: null };
 }
 
+/**
+ * Copy for the 「移除分组」 dialog (docs §4.6).
+ *
+ * Two variants, matching WorkBuddy's two generations of sidebar:
+ * - keep the tasks  -> `delete.space.dialog.content(WithTasks)`
+ * - delete them too -> `delete.workspace.dialog.contentWithTasks`
+ *
+ * One deliberate wording change: WorkBuddy says 「全部任务」, but that section does not exist in
+ * OpenBuddy — the ungrouped inbox is called 「最近」, and pointing users at a section they cannot
+ * find is worse than a one-word deviation.
+ */
+export function projectRemovalCopy(project: { name: string }, taskCount: number, deleteConversations: boolean): string {
+  if (taskCount === 0) return '确认后将从列表中移除该分组，请确认是否移除？';
+  if (deleteConversations) return `该分组下有 ${taskCount} 个任务，移除分组后这些任务将被同时删除，确认移除？`;
+  return `该分组下有 ${taskCount} 个任务。移除分组后这些任务将保留，可在「最近」中继续查看。`;
+}
+
 /** Basename that works for both separators, used to label a folder row. */
 export function folderLabel(folderPath: string): string {
   const parts = String(folderPath ?? '').split(/[\\/]/).filter(Boolean);

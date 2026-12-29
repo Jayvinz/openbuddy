@@ -788,8 +788,16 @@ export async function createOpenBuddyServer({
       }
 
       let sidebar = store.sidebarSettings;
+      let frozenProjects = null;
       if (body.sidebar !== undefined && body.sidebar !== null && typeof body.sidebar === 'object') {
+        const wasManual = store.sidebarSettings.groupSortMode === 'manual';
         sidebar = store.updateSidebarSettings(body.sidebar);
+        // Switching into manual mode must not reshuffle the list: freeze the order the user is
+        // currently looking at before `sortOrder` starts driving the render (docs §3.6 / §10).
+        if (!wasManual && sidebar.groupSortMode === 'manual') {
+          const ordered = store.freezeGroupOrder(Array.isArray(body.groupOrder) ? body.groupOrder : []);
+          frozenProjects = ordered.map((p) => ({ id: p.id, sortOrder: p.sortOrder }));
+        }
       }
 
       if (body.worktreeRoot !== undefined || body.worktreeLimit !== undefined) {
@@ -806,8 +814,10 @@ export async function createOpenBuddyServer({
         sidebar,
         ...store.worktreeSettings,
       };
-      publish('settings:updated', { settings });
-      res.json({ settings });
+      // Freezing the order rewrote `sortOrder` on every group, so clients need those values or
+      // their local copy would keep the stale ones and re-sort on the next render.
+      publish('settings:updated', { settings, ...(frozenProjects ? { projects: frozenProjects } : {}) });
+      res.json({ settings, ...(frozenProjects ? { projects: frozenProjects } : {}) });
     }),
   );
 

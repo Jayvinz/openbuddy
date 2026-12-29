@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CornerDownLeft, Loader2, Pin, Search, X } from 'lucide-react';
 import type { Project, Session } from '../types';
-import { normalize, searchTasks, SEARCH_LIMIT } from '../sidebar-search';
+import { collapse, normalize, searchTasks, SEARCH_LIMIT } from '../sidebar-search';
 import { kernelShortLabel } from './Kernel';
 
 interface TaskSearchModalProps {
@@ -200,15 +200,17 @@ export function TaskSearchModal({ open, sessions, projects, activeRuns, onClose,
  * before slicing — otherwise collapsing double spaces would shift every highlight.
  */
 function Highlighted({ text, ranges }: { text: string; ranges: [number, number][] }) {
-  if (ranges.length === 0) return <>{text}</>;
-  const normalized = normalize(text);
+  // Ranges index into `collapse(text)` — NOT into a lowercased copy. Rendering must keep the
+  // original case, otherwise searching for "MIGRATE" rewrites the title to "migrate the store".
+  const display = collapse(text);
+  if (ranges.length === 0) return <>{display}</>;
   const nodes: React.ReactNode[] = [];
   let cursor = 0;
   ranges.forEach(([start, end], index) => {
-    if (start > cursor) nodes.push(<span key={`plain-${index}`}>{normalized.slice(cursor, start)}</span>);
-    nodes.push(<mark key={`mark-${index}`}>{normalized.slice(start, end)}</mark>);
+    if (start > cursor) nodes.push(<span key={`plain-${index}`}>{display.slice(cursor, start)}</span>);
+    nodes.push(<mark key={`mark-${index}`}>{display.slice(start, end)}</mark>);
     cursor = end;
   });
-  if (cursor < normalized.length) nodes.push(<span key="plain-tail">{normalized.slice(cursor)}</span>);
+  if (cursor < display.length) nodes.push(<span key="plain-tail">{display.slice(cursor)}</span>);
   return <>{nodes}</>;
 }

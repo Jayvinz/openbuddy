@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../server/store.js';
 import { createOpenBuddyServer } from '../server/app.js';
-import { checkGroupName, folderLabel, nameWidth, truncateByNameWidth } from '../web/src/group-rules.ts';
+import { checkGroupName, folderLabel, nameWidth, projectRemovalCopy, truncateByNameWidth } from '../web/src/group-rules.ts';
 
 /**
  * Covers the group editor and the move-to-group picker: folder list rules, the validate endpoint
@@ -58,6 +58,25 @@ test('group-rules mirror the server: width, illegal chars, duplicates', () => {
   assert.equal(folderLabel('C:\\repo\\alpha'), 'alpha');
   assert.equal(folderLabel('/home/me/beta'), 'beta');
   assert.equal(folderLabel('C:\\repo\\alpha\\'), 'alpha');
+});
+
+test('removal copy switches with the delete-conversations checkbox', () => {
+  // Verbatim from `delete.space.*` / `delete.workspace.dialog.contentWithTasks`, with one
+  // deliberate wording change: OpenBuddy has no 「全部任务」 section, the inbox is 「最近」.
+  const project = { name: 'alpha' };
+
+  assert.equal(projectRemovalCopy(project, 0, false), '确认后将从列表中移除该分组，请确认是否移除？');
+  assert.equal(
+    projectRemovalCopy(project, 3, false),
+    '该分组下有 3 个任务。移除分组后这些任务将保留，可在「最近」中继续查看。',
+  );
+  assert.equal(
+    projectRemovalCopy(project, 3, true),
+    '该分组下有 3 个任务，移除分组后这些任务将被同时删除，确认移除？',
+  );
+
+  // Checking the box with zero tasks must not invent a "0 个任务" sentence.
+  assert.equal(projectRemovalCopy(project, 0, true), '确认后将从列表中移除该分组，请确认是否移除？');
 });
 
 test('validate endpoint badges folders that disappeared', async () => {

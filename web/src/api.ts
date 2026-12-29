@@ -255,6 +255,11 @@ export const api = {
   updateSettings: (payload: {
     defaultHarnessId?: string;
     sidebar?: Partial<SidebarSettings>;
+    /**
+     * Current visual group order, sent only when flipping into manual mode so the list does not
+     * jump (docs §3.6). The client knows the rendered order; the server cannot infer it.
+     */
+    groupOrder?: string[];
     worktreeRoot?: string | null;
     worktreeLimit?: number;
   }) =>

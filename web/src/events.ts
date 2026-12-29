@@ -290,8 +290,20 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
         worktreeRoot?: string | null;
         worktreeLimit?: number;
       };
+      // Flipping into manual mode rewrites every group's `sortOrder`; those values ride along so
+      // the local list keeps the exact order the user was looking at (docs §3.6).
+      const frozen = Array.isArray(evt.projects) ? (evt.projects as { id: string; sortOrder: number }[]) : [];
+      const frozenById = new Map(frozen.map((item) => [item.id, Number(item.sortOrder)]));
       return {
         ...prev,
+        projects:
+          frozen.length === 0
+            ? prev.projects
+            : sortProjects(
+                prev.projects.map((p) =>
+                  frozenById.has(p.id) ? { ...p, sortOrder: frozenById.get(p.id) as number } : p,
+                ),
+              ),
         settings: {
           ...prev.settings,
           // Undefined means "unchanged"; `worktreeRoot` is legitimately `null`, so it must be

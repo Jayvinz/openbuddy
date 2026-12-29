@@ -4,6 +4,8 @@ import { api } from './api';
 import { applyEvent } from './events';
 import { errorMessage } from './format';
 import { resolveDrop, type DragPayload, type DropContext, type DropTarget } from './sidebar-drag';
+import { sortGroups } from './sidebar-sections';
+import { projectRemovalCopy } from './group-rules';
 import type { AppState, Draft, GroupSortMode, PanelTab, PanelTabKind, Project, SectionKey, ServerEvent, Session, WorktreeStatus } from './types';
 import {
   WORKTREE_CLEANUP_FAILED_TOAST,
@@ -22,7 +24,7 @@ import { batchConfirmCopy } from './components/BatchBar';
 import { ArchivedTasksModal } from './components/ArchivedTasksModal';
 import { BrandMark } from './components/BrandMark';
 import { ChatPanel } from './components/ChatPanel';
-import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal } from './components/Modals';
+import { ConfirmDialog, KernelManagerModal, RenameProjectModal } from './components/Modals';
 import { GroupEditorModal } from './components/GroupEditorModal';
 import { MoveToGroupModal } from './components/MoveToGroupModal';
 import { TaskSearchModal } from './components/TaskSearchModal';
@@ -112,10 +114,10 @@ export default function App() {
   const [bootNonce, setBootNonce] = useState(0);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [revealTick, setRevealTick] = useState(0);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [kernelManagerOpen, setKernelManagerOpen] = useState(false);
   const [renameProject, setRenameProject] = useState<Project | null>(null);
   /** The full group editor: `{ project: null }` means "create". */
@@ -443,6 +445,9 @@ export default function App() {
   const handleOpenSearchHit = (session: Session) => {
     setSearchOpen(false);
     handleSelectSession(session.id);
+    // Tell the sidebar to reveal the row even if its group was collapsed — and even if this task
+    // was already the active one (no id change, so an id-based effect would never fire again).
+    setRevealTick((n) => n + 1);
     if (session.projectId) {
       const row = document.querySelector<HTMLElement>(`[data-group-id="${session.projectId}"]`);
       row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -462,18 +467,6 @@ export default function App() {
   };
 
   // ---------- projects ----------
-  const handleCreateProject = async (payload: { name?: string; path: string }) => {
-    const res = await api.createProject(payload);
-    setState((prev) => (prev ? applyEvent(prev, { type: 'project:created', project: res.project }) : prev));
-    setNewProjectOpen(false);
-    setSidebarOpen(false);
-    pushToast(res.createdDirectory ? `已创建目录并添加分组「${res.project.name}」` : `已添加分组「${res.project.name}」`, 'success');
-    if (state) {
-      setDraft(makeDraft(state, res.project.id));
-      setActiveSessionId(null);
-    }
-  };
-
   /** Full editor, "create" path. Also used by "保存到新分组" so the task can move in at once. */
   const handleCreateGroup = async (payload: { name: string; folders: { path: string; primary: boolean }[] }) => {
     try {
@@ -487,7 +480,17 @@ export default function App() {
         await moveTaskTo(moveId, res.project.id);
         pushToast(`已保存到分组「${res.project.name}」`, 'success');
       } else {
-        pushToast(`分组已保存`, 'success');
+        pushToast(
+          res.createdDirectory ? `已创建目录并添加分组「${res.project.name}」` : '分组已保存',
+          'success',
+        );
+        // Creating a group used to drop the user straight into a new task (the legacy modal did
+        // that). Keep it: otherwise the first thing after creating a group is an empty screen.
+        if (state) {
+          setDraft(makeDraft(state, res.project.id));
+          setActiveSessionId(null);
+        }
+        setSidebarOpen(false);
       }
     } catch (error) {
       pushToast(errorMessage(error), 'error');
@@ -540,19 +543,40 @@ export default function App() {
    * decision, which is why the confirm text promises the tasks survive.
    */
   const requestDeleteProject = (project: Project) => {
-    const tasks = state?.sessions.filter((s) => s.projectId === project.id && !s.archivedAt) || [];
+    const tasks = state?.sessions.filter((s) => s.projectId === project.id) || [];
     const count = tasks.length;
-    const description =
-      count === 0
-        ? `确认后将从列表中移除分组「${project.name}」，请确认是否移除？本地文件夹不会被删除。`
-        : `该分组下有 ${count} 个任务。移除分组后这些任务将保留，可在「最近」中继续查看。本地文件夹不会被删除。`;
+    // The checkbox owns no component state: re-render goes through `setConfirm`, exactly like the
+    // worktree cleanup toggle, so the copy and the request body can never disagree.
+    const removalState = { deleteConversations: false };
+
+    const renderExtra = (checked: boolean) => (
+      <div className="wt-delete-extra">
+        <label className="wt-delete-check">
+          <input
+            type="checkbox"
+            checked={checked}
+            onChange={(event) => {
+              removalState.deleteConversations = event.target.checked;
+              setConfirm((prev) =>
+                prev ? { ...prev, description: projectRemovalCopy(project, count, event.target.checked), extra: renderExtra(event.target.checked) } : prev,
+              );
+            }}
+          />
+          {/* Verbatim `delete.space.dialog.deleteConversations`. */}
+          <span>同时删除该分组下的所有对话</span>
+        </label>
+      </div>
+    );
+
     setConfirm({
       title: '移除分组',
-      description,
+      description: projectRemovalCopy(project, count, false),
       confirmLabel: '确认移除',
+      extra: count > 0 ? renderExtra(false) : undefined,
       action: async () => {
+        const deleteSessions = removalState.deleteConversations;
         try {
-          const res = await api.deleteProject(project.id);
+          const res = await api.deleteProject(project.id, { deleteSessions });
           setState((prev) =>
             prev
               ? applyEvent(prev, {
@@ -565,9 +589,11 @@ export default function App() {
           );
           if (draft?.projectId === project.id) setDraft(null);
           pushToast(
-            res.detachedSessionIds.length > 0
-              ? `已移除分组，${res.detachedSessionIds.length} 个任务已移到「最近」`
-              : `已移除分组「${project.name}」`,
+            deleteSessions
+              ? `已移除分组「${project.name}」，${res.sessionIds.length} 个任务已删除`
+              : res.detachedSessionIds.length > 0
+                ? `已移除分组，${res.detachedSessionIds.length} 个任务已移到「最近」`
+                : `已移除分组「${project.name}」`,
             'success',
           );
         } catch (error) {
@@ -611,14 +637,18 @@ export default function App() {
 
   const handleSetGroupSortMode = async (mode: GroupSortMode) => {
     try {
-      const res = await api.updateSettings({ sidebar: { groupSortMode: mode } });
+      // Flipping into manual mode must keep the order the user is looking at (docs §3.6).
+      // Only the client knows the rendered order — `updatedAt` mode sorts by `lastActivityAt`,
+      // which the raw `sortOrder` values from the v2 migration do not reflect.
+      const groupOrder =
+        mode === 'manual' && state ? sortGroups(state.projects, 'updatedAt').map((project) => project.id) : undefined;
+      const res = await api.updateSettings({ sidebar: { groupSortMode: mode }, groupOrder });
       setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
       pushToast(mode === 'manual' ? '已切换为手动排序' : '已切换为更新时间排序', 'success');
     } catch (error) {
       pushToast(errorMessage(error), 'error');
     }
   };
-
   const handleSetHideOtherInRecent = async (hidden: boolean) => {
     try {
       const res = await api.updateSettings({ sidebar: { hideOtherSectionsInRecent: hidden } });
@@ -779,7 +809,10 @@ export default function App() {
   const applySortGuide = async () => {
     setSortGuideOpen(false);
     try {
-      const res = await api.updateSettings({ sidebar: { groupSortMode: 'manual' } });
+      // Same freeze as the menu path: the guide appears *because* a drag was refused, so the user
+      // is looking at the `updatedAt` order and expects it to stay put.
+      const groupOrder = state ? sortGroups(state.projects, 'updatedAt').map((project) => project.id) : [];
+      const res = await api.updateSettings({ sidebar: { groupSortMode: 'manual' }, groupOrder });
       setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
       pushToast('已切换为手动排序，现在可以拖动分组调整顺序', 'success');
     } catch (error) {
@@ -1246,7 +1279,7 @@ export default function App() {
         onSelectSession={handleSelectSession}
         onSelectDraft={handleSelectDraft}
         onNewSession={handleNewSession}
-        onNewProject={() => setNewProjectOpen(true)}
+        onNewProject={() => setGroupEditor({ project: null })}
         onOpenSearch={() => setSearchOpen(true)}
         filter={taskFilter}
         onFilterChange={setTaskFilter}
@@ -1266,6 +1299,7 @@ export default function App() {
         onSetHideOtherInRecent={(hidden) => void handleSetHideOtherInRecent(hidden)}
         onSetSectionOrder={(order) => void handleSetSectionOrder(order)}
         onMarkSessionRead={handleMarkSessionRead}
+        revealTick={revealTick}
         onSeeFailure={handleSeeFailure}
         onDrop={(payload, target, ctx) => void handleSidebarDrop(payload, target, ctx)}
       />
@@ -1338,7 +1372,7 @@ export default function App() {
           <WelcomeView
             state={state}
             onOpenSidebar={() => setSidebarOpen(true)}
-            onNewProject={() => setNewProjectOpen(true)}
+            onNewProject={() => setGroupEditor({ project: null })}
             onSelectSession={handleSelectSession}
             onOpenKernelManager={() => setKernelManagerOpen(true)}
           />
@@ -1372,13 +1406,6 @@ export default function App() {
         ) : null}
       </div>
 
-      <NewProjectModal
-        open={newProjectOpen}
-        onClose={() => setNewProjectOpen(false)}
-        workspaceRoot={state.app.workspaceRoot}
-        existingCount={state.projects.length}
-        onCreate={handleCreateProject}
-      />
       <KernelManagerModal
         open={kernelManagerOpen}
         onClose={() => setKernelManagerOpen(false)}

@@ -92,6 +92,8 @@ interface SidebarProps {
   onSetSectionOrder: (order: SectionKey[]) => void;
   /** Clears a task's unread flag when it is opened (docs §3.12.7). */
   onMarkSessionRead: (session: Session) => void;
+  /** Increments whenever something (e.g. search) asks the sidebar to reveal the active task. */
+  revealTick: number;
   /** Records that a failed task's transcript has been looked at, so its flag stops nagging. */
   onSeeFailure: (session: Session) => void;
   onDrop: (payload: DragPayload, target: DropTarget, ctx: DropContext) => void;
@@ -132,6 +134,7 @@ export function Sidebar({
   onSetHideOtherInRecent,
   onSetSectionOrder,
   onMarkSessionRead,
+  revealTick,
   onSeeFailure,
   onDrop,
   archivedCount,
@@ -241,6 +244,22 @@ export function Sidebar({
   const batchAbortRef = useRef<AbortController | null>(null);
   const sessionsById = useMemo(() => new Map(state.sessions.map((s) => [s.id, s])), [state.sessions]);
   const projectById = useMemo(() => new Map(state.projects.map((p) => [p.id, p])), [state.projects]);
+
+  /**
+   * Opening a task must reveal it: a search hit can live in a collapsed group, and landing on an
+   * invisible row reads as "the search did nothing" (docs §10 搜索).
+   *
+   * Keyed on `revealTick`, not on `activeSessionId`: re-opening the *same* task changes no id, so
+   * an id-based effect would silently skip exactly the retry case. The tick also avoids reacting
+   * to ordinary session updates, which would keep re-expanding a group the user just collapsed.
+   */
+  useEffect(() => {
+    if (!revealTick || !activeSessionId) return;
+    const projectId = sessionsById.get(activeSessionId)?.projectId;
+    if (!projectId) return;
+    setCollapsedGroups((prev) => (prev[projectId] ? { ...prev, [projectId]: false } : prev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revealTick]);
   /** The task the hover card describes, resolved live so it never shows a stale title. */
   const hoverSession = hoverCard ? sessionsById.get(hoverCard.id) : undefined;
   const hoverGroupName = hoverSession?.projectId ? projectById.get(hoverSession.projectId)?.name ?? null : null;

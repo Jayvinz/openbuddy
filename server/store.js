@@ -354,6 +354,33 @@ export class Store {
   }
 
   /**
+   * Freeze the *current* visual order into `sortOrder` before switching to manual mode.
+   *
+   * Without this the list jumps the moment the mode flips: `updatedAt` mode sorts by
+   * `lastActivityAt`, while manual mode sorts by `sortOrder` — which still holds whatever the v2
+   * migration computed. The user asked to "keep dragging", not to "shuffle everything".
+   *
+   * `visibleIds` is the order the client is actually rendering (it knows about the filter and the
+   * active settings), so it is authoritative; anything it does not mention keeps trailing in its
+   * previous relative order.
+   */
+  freezeGroupOrder(visibleIds = []) {
+    const seen = new Set();
+    const next = [];
+    for (const id of visibleIds) {
+      if (typeof id !== 'string' || seen.has(id)) continue;
+      if (!this.getProject(id)) continue;
+      seen.add(id);
+      next.push(id);
+    }
+    // Preserve the previous manual order for the tail so ids the client omitted are not shuffled.
+    for (const project of this.listProjects()) {
+      if (!seen.has(project.id)) next.push(project.id);
+    }
+    return this.reorderProjects(next);
+  }
+
+  /**
    * Remove a group.
    *
    * Two semantics, both non-destructive to local files:

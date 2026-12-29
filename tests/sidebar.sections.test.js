@@ -344,6 +344,93 @@ test('API: pin endpoints, sidebar settings and reorder', async () => {
   }
 });
 
+/**
+ * Switching into manual mode must not reshuffle the list (docs §3.6 / §10).
+ *
+ * The two modes read different fields — `updatedAt` sorts by `lastActivityAt`, manual sorts by
+ * `sortOrder` — so a naive flip makes every group jump to wherever the v2 migration left its
+ * sortOrder. The client therefore sends the order it is currently rendering and the server
+ * freezes exactly that.
+ */
+test('switching to manual mode freezes the visible order instead of reshuffling', async () => {
+  const root = tmpDir('freeze');
+  const dataDir = path.join(root, 'data');
+  const workspaceRoot = path.join(root, 'ws');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+
+  const server = await createOpenBuddyServer({
+    port: 0,
+    dataDir,
+    workspaceRoot,
+    staticDir: path.join(root, 'none'),
+    autoProbe: true,
+  });
+  const base = server.url;
+  try {
+    const ids = [];
+    for (const name of ['old', 'mid', 'new']) {
+      const created = await api(base, 'POST', '/api/projects', { path: name, name });
+      ids.push(created.data.project.id);
+      // Spread creation times so `updatedAt` order is deterministic and differs from creation
+      // order later on.
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const [oldId, midId, newId] = ids;
+
+    // Push `old` to the top of the activity ordering by touching it with a newer task.
+    const t = (await api(base, 'POST', '/api/sessions', { projectId: oldId, harnessId: 'mock' })).data.session;
+    assert.equal(t.projectId, oldId);
+
+    // The rendered order in `updatedAt` mode: whoever has the newest activity first.
+    const stateBefore = await api(base, 'GET', '/api/state');
+    const rendered = stateBefore.data.projects
+      .slice()
+      .sort((a, b) => String(b.lastActivityAt ?? b.updatedAt).localeCompare(String(a.lastActivityAt ?? a.updatedAt)))
+      .map((p) => p.id);
+    assert.deepEqual(rendered, [oldId, newId, midId], 'newest activity first');
+
+    // Flip into manual mode carrying the rendered order, exactly like the client does.
+    const flipped = await api(base, 'PATCH', '/api/settings', {
+      sidebar: { groupSortMode: 'manual' },
+      groupOrder: rendered,
+    });
+    assert.equal(flipped.status, 200);
+    assert.equal(flipped.data.settings.sidebar.groupSortMode, 'manual');
+
+    // The response carries the frozen sortOrders, otherwise the client would keep stale values.
+    assert.deepEqual(
+      flipped.data.projects.slice().sort((a, b) => a.sortOrder - b.sortOrder).map((p) => p.id),
+      rendered,
+      'frozen order matches what the user saw',
+    );
+
+    const stateAfter = await api(base, 'GET', '/api/state');
+    assert.deepEqual(
+      stateAfter.data.projects.slice().sort((a, b) => a.sortOrder - b.sortOrder).map((p) => p.id),
+      rendered,
+      'persisted order survives a reload',
+    );
+
+    // Ids the client omitted must not be dropped or duplicated.
+    const partial = await api(base, 'PATCH', '/api/settings', {
+      sidebar: { groupSortMode: 'updatedAt' },
+      groupOrder: [],
+    });
+    assert.equal(partial.status, 200);
+    const backToManual = await api(base, 'PATCH', '/api/settings', {
+      sidebar: { groupSortMode: 'manual' },
+      groupOrder: [midId],
+    });
+    const order = backToManual.data.projects.slice().sort((a, b) => a.sortOrder - b.sortOrder).map((p) => p.id);
+    assert.equal(order[0], midId, 'the mentioned id moves first');
+    assert.equal(order.length, 3, 'no group is lost');
+    assert.equal(new Set(order).size, 3, 'no group is duplicated');
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('API: multi-folder groups resolve their workspace root from the primary folder', async () => {
   const root = tmpDir('multi');
   const dataDir = path.join(root, 'data');

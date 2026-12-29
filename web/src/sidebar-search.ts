@@ -44,12 +44,43 @@ export interface SearchResult {
 export const SEARCH_LIMIT = 50;
 
 /**
- * Lowercase and collapse whitespace so "Foo   Bar" and "foo bar" match the same way.
- * Highlight ranges are computed against this same normalized string, so the renderer must
- * normalize the title it displays identically.
+ * Collapse whitespace and trim, **preserving case**.
+ *
+ * This is what the renderer must use: highlight ranges are indices into the displayed title, so
+ * the string used for matching and the string used for rendering have to be the same shape.
+ * Lowercasing is applied only inside the comparison (`lower()`), never to the text that gets
+ * rendered — doing it in `normalize` made a search for `MIGRATE` visibly rewrite the title to
+ * `migrate the store` in the result row.
+ */
+export function collapse(text: string): string {
+  return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** Case-folded form used for matching only. */
+export function lower(text: string): string {
+  return String(text ?? '').toLowerCase();
+}
+
+/**
+ * Normalized form for *matching* (lowercased + whitespace-collapsed).
+ * Kept for the query and for tests that assert on the folded form.
  */
 export function normalize(text: string): string {
-  return String(text ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+  return lower(collapse(text));
+}
+
+/**
+ * Case-insensitive positions of `terms` inside `text`, as ranges valid on `collapse(text)`.
+ *
+ * `toLowerCase` can change string length for a handful of code points (e.g. `İ`), which would make
+ * the indices point at the wrong characters. When that happens we return no ranges rather than
+ * highlighting the wrong span.
+ */
+export function highlightRanges(text: string, terms: string[]): [number, number][] {
+  const haystack = collapse(text);
+  const folded = lower(haystack);
+  if (folded.length !== haystack.length) return [];
+  return matchRanges(folded, terms.map((term) => lower(collapse(term))));
 }
 
 /** Every occurrence of every term, merged into sorted non-overlapping ranges. */
@@ -119,15 +150,17 @@ export function searchTasks(query: string, sessions: Session[], projects: Projec
 
   const matched: { hit: SearchHit; position: number; activity: number }[] = [];
   for (const session of visible) {
-    const title = normalize(session.title);
-    if (!terms.every((term) => title.includes(term))) continue;
+    // Match on the folded title, but highlight against the *rendered* text so the original case
+    // and spacing survive in the result row.
+    const folded = lower(collapse(session.title));
+    if (!terms.every((term) => folded.includes(term))) continue;
     matched.push({
       hit: {
         session,
         groupName: session.projectId ? groupNames.get(session.projectId) ?? null : null,
-        ranges: matchRanges(title, terms),
+        ranges: highlightRanges(session.title, terms),
       },
-      position: indexOfAll(title, terms),
+      position: indexOfAll(folded, terms),
       activity: new Date(session.updatedAt).getTime() || 0,
     });
   }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { matchRanges, normalize, searchTasks, SEARCH_LIMIT } from '../web/src/sidebar-search.ts';
+import { collapse, highlightRanges, lower, matchRanges, normalize, searchTasks, SEARCH_LIMIT } from '../web/src/sidebar-search.ts';
 
 const project = (id, name) => ({
   id,
@@ -141,6 +141,39 @@ test('matchRanges reports every separate hit of one term', () => {
 test('normalize collapses whitespace so ranges line up with what is rendered', () => {
   assert.equal(normalize('  Foo   Bar  '), 'foo bar');
   assert.equal(normalize(undefined), '');
+});
+
+/**
+ * Regression: the result row used to render `normalize(title)`, which lowercases. Searching for
+ * `MIGRATE` therefore displayed `migrate the store` — the match worked but the title was visibly
+ * rewritten, and the row no longer showed what the task is actually called.
+ *
+ * Highlight ranges must index into the whitespace-collapsed original (`collapse`), and the
+ * renderer must slice that same string.
+ */
+test('highlight ranges keep the original case of the title', () => {
+  assert.equal(collapse('  Foo   Bar  '), 'Foo Bar', 'collapse trims and folds whitespace only');
+  assert.equal(lower('FooBar'), 'foobar');
+
+  const sessions = [task('c1', 'Migrate the Store')];
+  const { hits } = searchTasks('MIGRATE', sessions, projects);
+  assert.equal(hits.length, 1);
+
+  // The displayed text comes from `collapse(title)`, so it still reads "Migrate the Store".
+  const display = collapse(hits[0].session.title);
+  assert.equal(display, 'Migrate the Store');
+
+  // And slicing the display by the returned ranges highlights exactly the matched words.
+  const highlighted = hits[0].ranges.map(([start, end]) => display.slice(start, end));
+  assert.deepEqual(highlighted, ['Migrate'], 'the range lands on the original-cased word');
+});
+
+test('a title whose case folding changes its length is not mis-highlighted', () => {
+  // `İ`.toLowerCase() is two code units, so indices computed on the folded string would drift.
+  // Falling back to "no highlight" is correct; highlighting the wrong characters is not.
+  assert.deepEqual(highlightRanges('İstanbul', ['stan']), []);
+  // Ordinary titles still highlight normally.
+  assert.deepEqual(highlightRanges('Istanbul', ['stan']), [[1, 5]]);
 });
 
 test('matching is robust against a title with regex-special characters', () => {
