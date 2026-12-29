@@ -527,6 +527,16 @@ kbd {
   color: #ffb4a9;
 }
 
+/* Worktree 数量软提醒（docs §6.5）：warning 语气，与 error 的红分开，6s 自动消失。 */
+.toast-warning {
+  background: #3a2d12;
+  color: #fff6e0;
+}
+
+.toast-warning > svg {
+  color: #ffd479;
+}
+
 .toast-info > svg {
   color: #c8f169;
 }

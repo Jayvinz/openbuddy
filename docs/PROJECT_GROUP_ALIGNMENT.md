@@ -1,12 +1,17 @@
 # 项目 / 分组管理：WorkBuddy 功能对齐需求文档
 
-> 版本：v1.2（实施完成 / 阶段收尾）· 2026-12-29
+> 版本：v1.3（实施完成 / 阶段收尾 + Worktree 软提醒补齐）· 2026-12-29
 > 范围：左侧栏的「分组（项目）→ 任务（会话）」管理能力，含**分组内 `+` 新建会话时的 Worktree 独立工作区选项**
 > 目标：**严格复刻 WorkBuddy 的分组管理体验**，把当前 OpenBuddy 的「一目录一项目、只能重命名和移除」升级为与 WorkBuddy 一致的分组模型。
 > 本文同时充当验收记录：§10 的勾选只代表**有实测或单测证据**（每条注明方式），未勾选的条目均为
 > 「明确不复刻」或「无法对齐」，不再是实现缺口（清单见文末 §10 末尾的小结）。
 >
 > **v1.1 变更**：决策点 A/B/C/D 已确认（§8）；新增第 6 章 Worktree 完整规格；新增决策点 E；实施计划与验收清单补充 Worktree 条目。
+>
+> **v1.3 变更**：补齐 **Worktree 数量软提醒**（§6.5）——阈值 25、硬上限 50、每仓库每草稿一次、
+> 6 秒自动消失的 warning toast；`/api/worktrees/count` 的 `count` 改为 WorkBuddy 同款口径
+> （`git worktree list --porcelain` 的已注册 linked worktree 数，含手工创建的，排除主工作树）。
+> 新增 `tests/manual/verify-worktree-warning.mjs`（真实 Chromium + 真 git 仓库，6/6）。
 >
 > **v1.2 变更（阶段收尾）**：
 > 阶段一~四全部实施完毕并做了逐项复核。复核中发现并修复了 5 处缺陷（其中 2 处是
@@ -26,12 +31,12 @@
 > - `tests/manual/verify-remove-group.mjs` — 移除分组勾选项与请求体
 > - `tests/manual/verify-create-group.mjs` — 新建分组走完整编辑器 7/7
 > - `tests/manual/verify-wrapup-ui.mjs` — 结构/归属/上限 9/9
-> - 自动化测试：`npm test` **209 项**全部通过。
+> - `tests/manual/verify-worktree-warning.mjs` — Worktree 软提醒 6/6
+> - 自动化测试：`npm test` **213 项**全部通过。
 >
 > **仍存在的验证缺口（如实记录）**：
 > - 逐像素视觉保真（间距、字号、颜色值）未量化，只按规格描述实现。
 > - 移动端触摸拖拽不可用（原生 HTML5 DnD 限制），桌面端已覆盖。
-> - Worktree 软提醒（25 次）未实现（§6.8 明确首版不做）。
 > - 搜索的 Ctrl+K 仅验证了 Windows/Linux 的 `Ctrl`，`⌘K`（macOS）按代码同一分支处理，未在 macOS 实机验证。
 
 ---
@@ -1208,7 +1213,22 @@ resolveOwnerCwd(cwd) => worktreeSourceMap[cwd]?.sourceCwd ?? cwd
 
 提醒文案：`Worktree 任务工作区即将达到上限（{count}/{cleanupLimit}），可清理闲置任务，释放空间后再新建。`
 
-> OpenBuddy 首版建议：**只做硬上限 + 禁用开关**，暂不做 25 的软提醒与清理 UI（清理涉及大量 git 风险判断，见 §6.8）。但上限值照抄 50，并在设置里可改。
+> **OpenBuddy 实现（v1.3 补齐，源码依据 `WbWorktreeChip` + `countWorktrees`）**：
+> - **计数口径**：`git worktree list --porcelain` 的 `worktree ` 行数减 1（排除主工作树），
+>   即该仓库**已注册的 linked worktree 总数**——用户手工 `git worktree add` 的也计入，因为 25/50 是
+>   git 级磁盘预算，不是 OpenBuddy 任务数（对应 WorkBuddy `parseRegisteredLinkedWorktreeCount`）。
+>   非 git 目录或 git 失败时退回 OpenBuddy 会话数，保持接口形状稳定。
+> - **提醒文案**：`worktree.countWarning` 逐字照抄；`{cleanupLimit}` 传的是**硬上限 50**（WorkBuddy 传 `OB=50`），
+>   所以显示为 `（25/50）` 而不是 `（25/25）`。
+> - **触发条件**：是 git 仓库、计数已知、Worktree 开关已打开、且有已解析的基线分支（选中的分支或当前分支；
+>   空仓库没有分支时不提醒），且 `25 <= count < 50`。
+> - **呈现**：warning toast（`duration: 6e3`，6 秒自动消失）。
+> - **频率**：**每个仓库每个草稿只提醒一次**。WorkBuddy 用组件内 ref 按 cwd 记忆、cwd 变化时重置；
+>   OpenBuddy 同语义——同一草稿里关掉开关再打开不重复提醒，关闭重开草稿或切换分组后重新提醒。
+> - **刷新时机**：草稿打开时探测一次；**每次打开分支选择器再刷新一次**（对应 WorkBuddy
+>   `nt && isGit → refreshWorktreeCount()`）。若开关已开时刷新到 25，立即提醒。
+> - **硬上限 50**：WorkBuddy 在 `count >= 50` 且开关打开时会自动弹「清理 Worktree」对话框。清理向导按 §6.8
+>   明确不做，因此 OpenBuddy 保留原有处理：达到上限时禁用开关并提示上限文案（§6.4）。
 
 ### 6.6 删除 Worktree 任务（三层确认，必须区分）
 
@@ -1339,7 +1359,7 @@ WorkBuddy 的 worktree 子系统非常庞大（清理器就带了「未提交/�
 | `GET` | `/api/worktrees/git?cwd=` * | 探测 `{ isGit: boolean }`；用于决定 `+` 场景下开关是否可用 |
 | `GET` | `/api/worktrees/branches?cwd=` * | `{ branches: {type:'local'\|'remote', name, ref}[], currentBranch }`；过滤掉 `workbuddy/*` 与已被占用分支 |
 | `POST` | `/api/worktrees/branches/fetch?cwd=` * | `git fetch` 后返回同上结构 |
-| `GET` | `/api/worktrees/count?cwd=` * | `{ count, limit }`，用于上限判断 |
+| `GET` | `/api/worktrees/count?cwd=` * | `{ count, repoCount, limit }`：`count` = 该仓库 `git worktree list --porcelain` 已注册 linked worktree 数（非 git/失败回退为全部 OpenBuddy worktree 会话数），用于 25 软提醒与 50 上限；`repoCount` = 该仓库的 OpenBuddy worktree 会话数 |
 | `POST` | `/api/worktrees` * | body `{ repoCwd, baseBranch }` → `{ worktreePath, taskBranch, baseBranch }`；失败返回 4xx 并附 `reason` |
 | `DELETE` | `/api/worktrees` * | body `{ repoCwd, worktreePath, taskBranch }`；`git worktree remove` + 删分支 |
 | `GET` | `/api/worktrees/status?path=` * | `{ hasUncommittedChanges, stagedAdditions, stagedDeletions, unstagedAdditions, unstagedDeletions }`；仅用于删除前警告 |
@@ -1515,6 +1535,8 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
 5. ✅ 发送时创建 + 遮罩 + 失败回退。
 6. ✅ 删除 Worktree 任务的三层确认 + 未提交改动警告。
 7. ✅ 右侧工作台以 worktree 路径为根（`?sessionId=` 选根）。
+8. ✅ Worktree 数量软提醒（§6.5）：25 阈值、每仓库每草稿一次、6 秒 warning toast、打开选择器刷新计数；
+   计数口径改为 git 已注册 linked worktree 数（v1.3 补齐）。
 
 **验收**：见 §10「Worktree」全部条目。
 
@@ -1527,7 +1549,7 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
 
 `workbuddy/*` 任务分支仍然严格排除：拿任务分支再建一层 worktree 没有意义，且会让归属判断递归。
 
-**首版未做（见 §6.8）**：软上限提醒（25 次、每仓库一次）、批量清理向导、分支切换 dirty 三选一、独立「新建 Worktree」入口、远程分支丢失标记与虚拟滚动。
+**仍明确不做（见 §6.8）**：批量清理向导、分支切换 dirty 三选一、独立「新建 Worktree」入口、远程分支丢失标记与虚拟滚动。
 
 ### 阶段四：规模化能力（P2）
 
@@ -1788,6 +1810,17 @@ Worktree 与三分区结构耦合度低（只依赖「主要文件夹」与「�
   → 修复前 `=1` 被静默忽略：接口返回 `worktreeDeleted:false` 且 `worktreeError:null`，
   看起来像「清理成功」。已在 `server/app.js` 同时接受 `true` / `1`，并加接口级测试锁定。
 - [x] 达到 50 个后，开关禁用并提示上限文案。
+- [x] 该仓库已注册 linked worktree 数 ≥ 25 且 < 50 时，打开 Worktree 开关弹出 warning toast，
+  文案为 `Worktree 任务工作区即将达到上限（{count}/50），可清理闲置任务，释放空间后再新建。`，6 秒自动消失。
+  → 实测 `tests/manual/verify-worktree-warning.mjs`（真实 git 仓库 + 25 个 linked worktree，6/6）：
+  文案 `（25/50）` 逐字匹配、约 6 秒自动消失；单测 `tests/worktree.rules.test.js` 锁定阈值/边界/文案。
+- [x] 同一草稿里关掉再打开开关不重复提醒；关闭重开草稿或切换分组后重新提醒；< 25 不提醒。
+  → 同上（24 个 worktree 的对照组不弹；同草稿切换开关无第二次 toast）。
+- [x] 打开分支选择器会刷新计数（从 24 变 25 后重开选择器即触发提醒）。
+  → 同上（脚本在草稿打开后手工 `git worktree add` 第 25 个，重开选择器触发提醒）。
+- [x] `/api/worktrees/count` 的 `count` 来自 `git worktree list --porcelain`（手工创建的 worktree 也计入），
+  非 git 目录回退为会话数。
+  → 单测 `tests/worktree.test.js`：`parseLinkedWorktreeCount`、`countWorktrees`（手工 `worktree add` 后计数 +1）。
 - [x] 探测超时与「不是 git 仓库」区分开（§6.9）：超时提示重试，普通目录才提示 `git init`。
 - [x] `node --test tests/*.test.js` 在 16 核满载下连跑 5 轮全部通过（修复前 5 轮里失败 3 轮）。
 - [x] 右侧工作台（文件夹/变更/产物）在 worktree 会话中以 worktree 路径为根。

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   TASK_BRANCH_PREFIX,
   WORKTREE_CLEANUP_FAILED_TOAST,
+  WORKTREE_CLEANUP_HINT,
   WORKTREE_DISABLED_LIMIT,
   WORKTREE_DISABLED_NOT_GIT,
   WORKTREE_FALLBACK_TOAST,
@@ -13,8 +14,10 @@ import {
   groupBranches,
   isTaskBranch,
   isWorktreeTask,
+  shouldWarnWorktreeCount,
   worktreeBlockReason,
   worktreeChipLabel,
+  worktreeCountWarning,
   worktreeDirtyDetail,
   worktreeDirtyWarning,
 } from '../web/src/worktree-rules.ts';
@@ -167,4 +170,44 @@ test('toast and hint copy matches WorkBuddy', () => {
     WORKTREE_SWITCH_HINT,
     '启用后，OpenBuddy 会基于所选分支为任务创建独立工作区，避免直接修改原工作目录中的文件。',
   );
+});
+
+/* ---------- count soft reminder (docs §6.5) ---------- */
+
+test('count warning copy matches WorkBuddy and shows the hard limit as denominator', () => {
+  assert.equal(WORKTREE_CLEANUP_HINT, 25);
+  assert.equal(
+    worktreeCountWarning(26, 50),
+    'Worktree 任务工作区即将达到上限（26/50），可清理闲置任务，释放空间后再新建。',
+  );
+});
+
+test('soft reminder fires only in a git repo, with the switch on and a branch, at >= 25 and < 50', () => {
+  const base = {
+    isGit: true,
+    count: 25,
+    enabled: true,
+    baseBranch: null,
+    currentBranch: 'main',
+    limit: 50,
+    alreadyWarned: false,
+  };
+  assert.equal(shouldWarnWorktreeCount(base), true);
+  // Follow-the-current-branch (baseBranch null) still has a resolved branch.
+  assert.equal(shouldWarnWorktreeCount({ ...base, count: 49 }), true);
+  // Selecting an explicit base branch counts as a resolved branch too.
+  assert.equal(shouldWarnWorktreeCount({ ...base, baseBranch: 'dev', currentBranch: null }), true);
+
+  assert.equal(shouldWarnWorktreeCount({ ...base, count: 24 }), false, 'below the 25 threshold');
+  assert.equal(shouldWarnWorktreeCount({ ...base, count: 50 }), false, 'hard limit takes over at 50');
+  assert.equal(
+    shouldWarnWorktreeCount({ ...base, baseBranch: null, currentBranch: null }),
+    false,
+    'no branch resolved (empty repo)',
+  );
+  assert.equal(shouldWarnWorktreeCount({ ...base, enabled: false }), false, 'switch is off');
+  assert.equal(shouldWarnWorktreeCount({ ...base, isGit: false }), false, 'not a git repo');
+  assert.equal(shouldWarnWorktreeCount({ ...base, count: null }), false, 'count unknown');
+  assert.equal(shouldWarnWorktreeCount({ ...base, count: Number.NaN }), false, 'count NaN');
+  assert.equal(shouldWarnWorktreeCount({ ...base, alreadyWarned: true }), false, 'already warned this repo');
 });

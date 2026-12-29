@@ -17,12 +17,12 @@
   - **批量操作**：全选 / 已选 N 项 / 批量归档 / 批量删除 / 进度条 / 协作式取消；「已归档的任务」支持搜索 / 恢复 / 永久删除。
   - **状态聚合小旗标**：折叠分组头的失败 / 运行中 / 未读汇总（挂载 `unread` 与 `failedSeenIds`）。
   - **任务悬停卡**、**分区顺序拖拽**、**会话数量上限提示**（`OPENBUDDY_MAX_SESSIONS` 可覆盖，默认 500）。
-- **Worktree 独立工作区**：分组内 `+` 新建任务时可开启「使用 Worktree」并选择基线分支，发送时创建（`workbuddy/<slug>-<8位hex>` 分支 + `<worktrees>/<仓库名>/<dirName>` 目录），失败自动回退为普通任务；worktree 任务仍归属原分组；删除时可选同时清理分支与文件（默认不清理），未提交改动会红字警告。
+- **Worktree 独立工作区**：分组内 `+` 新建任务时可开启「使用 Worktree」并选择基线分支，发送时创建（`workbuddy/<slug>-<8位hex>` 分支 + `<worktrees>/<仓库名>/<dirName>` 目录），失败自动回退为普通任务；worktree 任务仍归属原分组；删除时可选同时清理分支与文件（默认不清理），未提交改动会红字警告；**数量软提醒**：该仓库已注册 linked worktree 达到 25 个时弹出 warning toast（6 秒自动消失、每仓库每草稿一次、文案分母为硬上限 50），打开选择器时刷新计数。
 - **WorkBuddy 风格右侧工作台**：会话页右侧标签页面板，复刻新标签页（打开浏览器 / 查看文件夹 / 查看变更 / 新建临时对话 + 产物列表）；标签页支持新建、切换、中键关闭；支持最大化分栏、拖动调宽、顶栏开关与 `Ctrl+Shift+B` 快捷键；移动端全屏覆盖。
 - **只读文件预览**：文件夹浏览（隐藏 `node_modules` / `.git`）、Markdown（相对图片路径解析到 `/raw`）、代码文本、图片、二进制占位预览；Git 变更列表（状态徽标、增删行数、分支）；内置浏览器（地址栏 / 刷新 / 新窗口打开）；临时对话（`temporary` 会话，侧栏隐藏，关闭标签页即删除）。
 - **后端工作区接口**：`GET /api/projects/:id/tree|file|raw|changes|artifacts`，统一项目内相对路径校验与符号链接越界防护。
 - **输入面板（复刻 WorkBuddy）**：`+` 添加上下文、`允许完全访问` 权限说明、状态环、模型选择 / 覆盖、语音输入、圆形发送按钮；模型覆盖从顶栏迁移到输入面板。
-- 测试补充：`tests/manual/` 下 7 个真实浏览器验证脚本（不随 `npm test` 运行，用 Playwright 驱动验收清单实测）；`npm test` 增至 209 项。
+- 测试补充：`tests/manual/` 下 8 个真实浏览器验证脚本（不随 `npm test` 运行，用 Playwright 驱动验收清单实测）；`npm test` 增至 213 项。
 
 ### 修复
 
@@ -34,6 +34,7 @@
 - **Worktree 探测超时被当成「不是 git 仓库」**：改为区分超时与真正非仓库，超时提示重试；测试侧可用 `OPENBUDDY_GIT_TIMEOUT_SCALE` 放大超时。
 - **`?deleteWorktree=1` 被静默忽略**：同时接受 `true` 与 `1`（此前返回看起来像清理成功）。
 - **`mergeMeta` 白名单漏字段**：`unread` 等未合并导致未读圆点不消失；补上逐字段往返测试与结构性审计测试（`Session` / `SessionMeta` / `sessionMeta()` / `mergeMeta` 四份清单一致）。
+- **`/api/worktrees/count` 计数口径改为 git 级**：`count` 现在取 `git worktree list --porcelain` 的已注册 linked worktree 数（排除主工作树，手工创建的也计入），与 WorkBuddy 一致；非 git 目录或 git 失败时回退为 OpenBuddy 会话数。
 - 首轮 Claude Code 会话在已有预分配 UUID 时误用 `--resume` 导致 `No conversation found`；改为首轮 `--session-id`、确认存在后再 `--resume`，并对 `already in use` 自动重试。
 - 适配器自动探测可运行的 Claude Code 可执行文件（回退旧版），并缓存失效后重新探测。
 - Markdown 预览中相对路径图片无法显示的问题（统一改写为项目 `/raw` 接口）。

@@ -9,11 +9,13 @@ import { execFileSync } from 'node:child_process';
 import {
   DEFAULT_WORKTREE_LIMIT,
   buildDirName,
+  countWorktrees,
   createWorktree,
   deleteWorktree,
   isGitRepo,
   isTaskBranch,
   listBranches,
+  parseLinkedWorktreeCount,
   sanitizeRepoDirName,
   slugifyBranch,
   taskBranchFor,
@@ -301,6 +303,42 @@ async function api(base, method, url, body) {
   return { status: res.status, data };
 }
 
+test('parseLinkedWorktreeCount matches WorkBuddy: count headers minus the main worktree', () => {
+  const output = [
+    'worktree C:/repo',
+    'HEAD abcdef',
+    'branch refs/heads/main',
+    '',
+    'worktree C:/wt/a',
+    'HEAD 123456',
+    'branch refs/heads/workbuddy/a',
+    '',
+  ].join('\n');
+  assert.equal(parseLinkedWorktreeCount(output), 1);
+  assert.equal(parseLinkedWorktreeCount('worktree C:/repo\nHEAD x\n'), 0);
+  assert.equal(parseLinkedWorktreeCount(''), 0);
+  assert.equal(parseLinkedWorktreeCount('garbage'), 0);
+});
+
+test('countWorktrees counts registered linked worktrees, including ones added by hand', async () => {
+  const repo = path.join(tmpRoot, 'repo-count');
+  const { git } = gitInit(repo);
+  assert.equal(await countWorktrees(repo), 0);
+
+  // The 25/50 budget is git-level (WorkBuddy reads `git worktree list --porcelain`), so a
+  // worktree the user added outside OpenBuddy must count as well.
+  const manual = path.join(tmpRoot, 'manual-wt');
+  git('worktree', 'add', '--detach', manual);
+  assert.equal(await countWorktrees(repo), 1);
+  git('worktree', 'remove', '--force', manual);
+  assert.equal(await countWorktrees(repo), 0);
+
+  // Not a repository -> null, so callers fall back to OpenBuddy session counts.
+  const plain = path.join(tmpRoot, 'plain-count');
+  fs.mkdirSync(plain, { recursive: true });
+  assert.equal(await countWorktrees(plain), null);
+});
+
 test('API worktrees: create at send time, group ownership, fallback and delete', async () => {
   const root = path.join(tmpRoot, 'api');
   const repo = path.join(root, 'group-repo');
@@ -408,9 +446,12 @@ test('API worktrees: create at send time, group ownership, fallback and delete',
     assert.equal(fs.existsSync(wt2.worktree.worktreePath), false);
 
     // ---- count endpoint ----
+    // wtSession was deleted without cleanup, so its linked worktree still exists and is counted
+    // by git (the count is git-level, not a count of OpenBuddy tasks).
     const count = await api(base, 'GET', `/api/worktrees/count?cwd=${encodeURIComponent(repo)}`);
     assert.equal(count.data.limit, 50);
     assert.equal(typeof count.data.count, 'number');
+    assert.equal(count.data.count, 1, 'a deleted task whose worktree files remain is still a registered worktree');
 
     // ---- the cleanup switch accepts ?deleteWorktree=1, not just "true" ----
     // A query flag written as `=1` is what any shell script produces; treating only 'true' as

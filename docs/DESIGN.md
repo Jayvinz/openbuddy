@@ -627,7 +627,7 @@ toasts[] / probing
 
 ## 11. 验证状态
 
-### 11.1 自动化测试（`npm test`，209 项全部通过）
+### 11.1 自动化测试（`npm test`，213 项全部通过）
 
 > 分组 / 任务管理相关的测试（存储迁移、侧栏规则、Worktree、SSE 白名单审计等）见 README「测试」一节与 [`PROJECT_GROUP_ALIGNMENT.md`](PROJECT_GROUP_ALIGNMENT.md) §10；下面只列 v0.1.0 时期的解析器与主流程用例。
 

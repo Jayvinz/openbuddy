@@ -31,6 +31,8 @@ export interface ComposerWorktree {
   blockReason: string | null;
   onToggle: (enabled: boolean) => void;
   onSelectBranch: (branch: string | null) => void;
+  /** Refreshed when the picker opens, matching WorkBuddy's count refresh on panel open. */
+  onCountChange?: (count: number, limit: number) => void;
 }
 
 interface ComposerProps {
@@ -409,6 +411,7 @@ export function Composer({
                       baseBranch={worktree.baseBranch}
                       currentBranch={worktree.currentBranch}
                       blockReason={worktree.blockReason}
+                      onCountChange={worktree.onCountChange}
                       onToggle={worktree.onToggle}
                       onSelectBranch={(branch) => {
                         // Choosing a base branch *is* the intent to use a worktree, so the switch
