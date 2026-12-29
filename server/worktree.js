@@ -146,6 +146,32 @@ export async function occupiedBranches(repoCwd) {
 }
 
 /**
+ * Parse the number of *registered linked* worktrees from `git worktree list --porcelain`.
+ *
+ * Copied from WorkBuddy's `parseRegisteredLinkedWorktreeCount`: count `worktree ` headers and
+ * subtract one for the main working tree. Every linked worktree counts — including ones the user
+ * added by hand — because the 25/50 budget is a git-level budget, not a count of OpenBuddy
+ * sessions. Clamped at 0 for a malformed output.
+ */
+export function parseLinkedWorktreeCount(stdout) {
+  let total = 0;
+  for (const line of String(stdout ?? '').split(/\r?\n/)) {
+    if (line.startsWith('worktree ')) total += 1;
+  }
+  return Math.max(0, total - 1);
+}
+
+/**
+ * Number of linked worktrees registered for the repository containing `repoCwd`.
+ * Returns `null` when git fails (not a repository, timeout): callers fall back to session counts.
+ */
+export async function countWorktrees(repoCwd) {
+  const res = await git(repoCwd, ['worktree', 'list', '--porcelain'], { timeoutMs: 8000 });
+  if (!res.ok) return null;
+  return parseLinkedWorktreeCount(res.stdout);
+}
+
+/**
  * Local + remote branches, filtered for use as a worktree base.
  *
  * Only `workbuddy/*` is hidden: those are task branches, and basing a worktree on one would nest

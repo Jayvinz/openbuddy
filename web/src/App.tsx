@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import { AlertCircle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
 import { api } from './api';
 import { applyEvent } from './events';
 import { errorMessage } from './format';
@@ -11,7 +11,9 @@ import {
   WORKTREE_CLEANUP_FAILED_TOAST,
   WORKTREE_FALLBACK_TOAST,
   deleteDialogCopy,
+  shouldWarnWorktreeCount,
   worktreeBlockReason,
+  worktreeCountWarning,
   worktreeDirtyDetail,
   worktreeDirtyWarning,
 } from './worktree-rules';
@@ -33,7 +35,7 @@ import { RightPanel } from './components/RightPanel';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
 
-type ToastTone = 'info' | 'success' | 'error';
+type ToastTone = 'info' | 'success' | 'error' | 'warning';
 interface Toast {
   id: number;
   message: string;
@@ -309,7 +311,9 @@ export default function App() {
       () => {
         setToasts((prev) => prev.filter((toast) => toast.id !== id));
       },
-      tone === 'error' ? 5600 : 3200,
+      // WorkBuddy's worktree count warning auto-dismisses after 6s (`duration: 6e3`); errors
+      // linger a little longer than ordinary confirmations.
+      tone === 'warning' ? 6000 : tone === 'error' ? 5600 : 3200,
     );
   }, []);
 
@@ -428,6 +432,48 @@ export default function App() {
       cancelled = true;
     };
   }, [draftRepoCwd, worktreeLimit]);
+
+  /**
+   * The picker refreshes the worktree count when it opens (WorkBuddy's chip does the same): the
+   * count drives both the 25 soft reminder and the 50 ceiling, and another tab may have created
+   * or cleaned a worktree since the draft opened.
+   */
+  const handleWorktreeCountChange = useCallback(
+    (count: number, limit: number) => {
+      setWorktreeProbe((prev) => (prev && prev.cwd === draftRepoCwd ? { ...prev, count, limit } : prev));
+    },
+    [draftRepoCwd],
+  );
+
+  /**
+   * Soft reminder (docs §6.5): turning the Worktree switch on in a repository with >= 25 linked
+   * worktrees shows a warning toast once. WorkBuddy keeps the "already warned" marker in a ref
+   * keyed by repo cwd and resets it when the cwd changes, so switching repositories — or closing
+   * and reopening the draft — warns again.
+   */
+  const worktreeWarnedRepo = useRef<string | null>(null);
+  useEffect(() => {
+    worktreeWarnedRepo.current = null;
+  }, [draftRepoCwd]);
+  useEffect(() => {
+    if (!draft || !draftRepoCwd || worktreeProbe?.cwd !== draftRepoCwd) return;
+    const alreadyWarned = worktreeWarnedRepo.current === draftRepoCwd;
+    if (
+      !shouldWarnWorktreeCount({
+        isGit: worktreeProbe.isGit,
+        count: worktreeProbe.count,
+        enabled: draft.worktree.enabled,
+        baseBranch: draft.worktree.baseBranch,
+        currentBranch: worktreeProbe.currentBranch,
+        limit: worktreeProbe.limit,
+        alreadyWarned,
+      })
+    ) {
+      return;
+    }
+    worktreeWarnedRepo.current = draftRepoCwd;
+    pushToast(worktreeCountWarning(worktreeProbe.count, worktreeProbe.limit), 'warning');
+  }, [draft, draftRepoCwd, worktreeProbe, pushToast]);
 
   // ---------- navigation ----------
   const handleSelectSession = (id: string) => {
@@ -1363,6 +1409,7 @@ export default function App() {
                             }
                           : prev,
                       ),
+                    onCountChange: handleWorktreeCountChange,
                   }
                 : null
             }
@@ -1498,6 +1545,8 @@ export default function App() {
               <CheckCircle2 size={16} />
             ) : toast.tone === 'error' ? (
               <AlertCircle size={16} />
+            ) : toast.tone === 'warning' ? (
+              <AlertTriangle size={16} />
             ) : (
               <Info size={16} />
             )}

@@ -21,6 +21,54 @@ export const WORKTREE_CREATING_HINT = '代码和环境一起搬，大项目稍�
 export const WORKTREE_FALLBACK_TOAST = 'Worktree 创建失败，已回退为普通任务。';
 export const WORKTREE_CLEANUP_FAILED_TOAST = '任务已删除，Worktree 分支和文件删除失败';
 
+/**
+ * Soft-reminder threshold (WorkBuddy's `kRe` / `WORKTREE_CLEANUP_HINT`): turning the Worktree
+ * switch on at this many linked worktrees shows a one-off warning toast (docs §6.5).
+ */
+export const WORKTREE_CLEANUP_HINT = 25;
+
+/**
+ * Copy for the soft reminder, verbatim from WorkBuddy's `worktree.countWarning`.
+ *
+ * `cleanupLimit` is the **hard** limit (50), not the 25 threshold — WorkBuddy interpolates
+ * `cleanupLimit: OB` with `OB = 50`, so the warning reads `（26/50）` rather than `（26/25）`.
+ */
+export function worktreeCountWarning(count: number, cleanupLimit: number): string {
+  return `Worktree 任务工作区即将达到上限（${count}/${cleanupLimit}），可清理闲置任务，释放空间后再新建。`;
+}
+
+export interface WorktreeCountWarningInput {
+  isGit: boolean;
+  /** Registered linked worktrees for the repository; `null`/`undefined` while unknown. */
+  count: number | null | undefined;
+  enabled: boolean;
+  baseBranch: string | null;
+  currentBranch: string | null;
+  limit: number;
+  /** True when this repository has already shown the reminder since the draft opened. */
+  alreadyWarned: boolean;
+}
+
+/**
+ * Whether the "approaching the limit" reminder should fire now.
+ *
+ * Mirrors WorkBuddy's Worktree chip effect:
+ *  - only in a git repository with a known numeric count;
+ *  - only while the Worktree switch is on **and** a base branch is resolved (an empty repo
+ *    without any branch gets no reminder);
+ *  - only from the soft threshold (25) up to — but excluding — the hard limit (50): at the hard
+ *    limit the switch is disabled, and WorkBuddy opens its cleanup dialog instead of the toast;
+ *  - once per repository until the draft switches repositories.
+ */
+export function shouldWarnWorktreeCount(input: WorktreeCountWarningInput): boolean {
+  if (!input.isGit || typeof input.count !== 'number' || !Number.isFinite(input.count)) return false;
+  if (!input.enabled) return false;
+  if (!input.baseBranch && !input.currentBranch) return false;
+  if (input.count < WORKTREE_CLEANUP_HINT) return false;
+  if (Number.isFinite(input.limit) && input.count >= input.limit) return false;
+  return !input.alreadyWarned;
+}
+
 export function isTaskBranch(ref: string): boolean {
   const name = String(ref ?? '').replace(/^refs\/(heads|remotes)\//, '');
   return name.startsWith(TASK_BRANCH_PREFIX);

@@ -25,6 +25,7 @@ export function WorktreePicker({
   blockReason,
   onToggle,
   onSelectBranch,
+  onCountChange,
   onClose,
 }: {
   cwd: string;
@@ -35,6 +36,8 @@ export function WorktreePicker({
   blockReason: string | null;
   onToggle: (enabled: boolean) => void;
   onSelectBranch: (branch: string | null) => void;
+  /** Refreshed on open so the 25-reminder / 50-ceiling see the current count. */
+  onCountChange?: (count: number, limit: number) => void;
   onClose: () => void;
 }) {
   const [query, setQuery] = useState('');
@@ -66,6 +69,23 @@ export function WorktreePicker({
       cancelled = true;
     };
   }, [cwd]);
+
+  // WorkBuddy's chip refreshes `countWorktrees` whenever this panel opens: the linked-worktree
+  // count is independent of OpenBuddy state, so a stale value from draft-open would misreport the
+  // 25 soft reminder and the 50 ceiling.
+  useEffect(() => {
+    if (!onCountChange) return;
+    let cancelled = false;
+    api
+      .getWorktreeCount(cwd)
+      .then((res) => {
+        if (!cancelled && typeof res.count === 'number') onCountChange(res.count, res.limit);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [cwd, onCountChange]);
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {

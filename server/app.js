@@ -19,6 +19,7 @@ import {
 } from './workspace.js';
 import {
   DEFAULT_WORKTREE_ROOT,
+  countWorktrees,
   createWorktree,
   deleteWorktree,
   isGitRepo,
@@ -408,7 +409,7 @@ export async function createOpenBuddyServer({
         (typeof body.worktree !== 'object' || body.worktree.enabled !== false);
       if (wantsWorktree) {
         const repoCwd = String(body.worktree?.repoCwd || cwd || '').trim();
-        const counts = worktreeCounts(repoCwd && path.isAbsolute(repoCwd) ? repoCwd : null);
+        const counts = await worktreeCounts(repoCwd && path.isAbsolute(repoCwd) ? repoCwd : null);
         try {
           if (counts.count >= counts.limit) {
             throw new HttpError(409, '已达关联 Worktree 工作区上限，请先清理闲置 Worktree 后再使用。');
@@ -651,14 +652,29 @@ export async function createOpenBuddyServer({
     return store.worktreeSettings.worktreeRoot || DEFAULT_WORKTREE_ROOT;
   }
 
-  function worktreeCounts(repoCwd = null) {
+  /**
+   * Worktree counts for a repository (or the whole app when `repoCwd` is null).
+   *
+   * `count` is WorkBuddy's `countWorktrees`: registered linked worktrees from
+   * `git worktree list --porcelain`, main working tree excluded. That budget is git-level — a
+   * worktree the user added by hand counts too — because the 25/50 thresholds protect disk space,
+   * not the number of OpenBuddy tasks. Falls back to the OpenBuddy session count when git cannot
+   * answer (non-repository folder or git error), which keeps the response shape stable.
+   * `repoCount` stays as the OpenBuddy-session count scoped to this repository.
+   */
+  async function worktreeCounts(repoCwd = null) {
     const limit = store.worktreeSettings.worktreeLimit;
     const all = store.listWorktreeSessions();
     const key = repoCwd ? folderKey(repoCwd) : null;
     const repoCount = key
       ? all.filter((session) => session.worktree?.sourceCwd && folderKey(session.worktree.sourceCwd) === key).length
       : all.length;
-    return { count: all.length, repoCount, limit };
+    let count = all.length;
+    if (key) {
+      const gitCount = await countWorktrees(repoCwd);
+      if (typeof gitCount === 'number') count = gitCount;
+    }
+    return { count, repoCount, limit };
   }
 
   // Is this folder a git repo? Drives whether the Worktree switch can be enabled at all.
@@ -693,7 +709,7 @@ export async function createOpenBuddyServer({
     '/api/worktrees/count',
     asyncRoute(async (req, res) => {
       const cwd = String(req.query.cwd || '').trim();
-      res.json(worktreeCounts(cwd && path.isAbsolute(cwd) ? cwd : null));
+      res.json(await worktreeCounts(cwd && path.isAbsolute(cwd) ? cwd : null));
     }),
   );
 
@@ -701,7 +717,7 @@ export async function createOpenBuddyServer({
     '/api/worktrees',
     asyncRoute(async (req, res) => {
       const repoCwd = requireRepoDir(req.body?.repoCwd);
-      const counts = worktreeCounts(repoCwd);
+      const counts = await worktreeCounts(repoCwd);
       if (counts.count >= counts.limit) {
         throw new HttpError(409, '已达关联 Worktree 工作区上限，请先清理闲置 Worktree 后再使用。');
       }

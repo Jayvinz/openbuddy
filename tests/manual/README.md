@@ -31,3 +31,4 @@ data directory and removes it afterwards; screenshots land in `.tmp-manual/shots
 | `verify-remove-group.mjs` | 「同时删除该分组下的所有对话」 checkbox: default off, body copy rewrite, `deleteSessions` in the request |
 | `verify-create-group.mjs` | 「新建分组」 opens the full editor, folder list + primary switch, creates the group and enters a new draft |
 | `verify-wrapup-ui.mjs` | Section order and empty states, default-expanded groups, count while collapsed, `hideOtherSectionsInRecent` toggle, 16-folder cap disabled state |
+| `verify-worktree-warning.mjs` | Worktree count soft reminder: exact warning copy with the hard limit as denominator, 25 threshold vs a 24-worktree control, count refresh when the picker reopens, 6s auto-dismiss, once per repo per draft |
