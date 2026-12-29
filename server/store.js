@@ -526,7 +526,6 @@ export class Store {
       model: model || null,
       handle: handle || null,
       handleConfirmed: false,
-      needsContext: false,
       temporary: Boolean(temporary),
       // Lifecycle status drives the status filter (docs §3.10); a fresh task has not run yet.
       status: 'pending',
@@ -560,7 +559,6 @@ export class Store {
       harnessId: session.harnessId,
       model: session.model || null,
       status: normalizeSessionStatus(session.status),
-      needsContext: Boolean(session.needsContext),
       temporary: Boolean(session.temporary),
       cwd: session.cwd ?? null,
       worktree: session.worktree ?? null,

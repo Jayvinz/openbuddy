@@ -71,7 +71,7 @@ export function WelcomeView({ state, onOpenSidebar, onNewProject, onSelectSessio
                   <Cpu size={18} />
                 </div>
                 <h3>内核自由替换</h3>
-                <p>统一适配层把各 CLI 的事件流映射为同一套协议。会话中途也能切换内核并保留上下文。</p>
+                <p>统一适配层把各 CLI 的事件流映射为同一套协议。每个会话在建立时选定内核，之后保持不变。</p>
               </div>
               <div className="feature-card">
                 <div className="feature-icon">

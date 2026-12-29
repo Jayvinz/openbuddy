@@ -751,7 +751,7 @@ export default function App() {
     if (!session.unread) return;
     setState((prev) =>
       prev
-        ? applyEvent(prev, { type: 'session:updated', session: { ...session, unread: false }, harnessChanged: false, contextMigrated: false })
+        ? applyEvent(prev, { type: 'session:updated', session: { ...session, unread: false } })
         : prev,
     );
     void api.updateSession(session.id, { unread: false }).catch(() => {});
@@ -928,7 +928,7 @@ export default function App() {
     try {
       const res = await api.updateSession(session.id, { archived: false });
       setState((prev) =>
-        prev ? applyEvent(prev, { type: 'session:updated', session: res.session, harnessChanged: false, contextMigrated: false }) : prev,
+        prev ? applyEvent(prev, { type: 'session:updated', session: res.session }) : prev,
       );
       pushToast('任务已恢复', 'success');
     } catch (error) {
@@ -1112,40 +1112,18 @@ export default function App() {
 
   const configureSession = async (session: Session, patch: { harnessId?: string; model?: string }) => {
     try {
+      /**
+       * The kernel is immutable once the session exists (docs §2.3). The UI no longer offers the
+       * switch, but this guard keeps any future component from sending a request that the server
+       * would refuse anyway — and it explains *why* instead of surfacing a bare 409.
+       */
       if (patch.harnessId !== undefined && patch.harnessId !== session.harnessId) {
-        const res = await api.updateSession(session.id, { harnessId: patch.harnessId });
-        setState((prev) =>
-          prev
-            ? applyEvent(prev, {
-                type: 'session:updated',
-                session: res.session,
-                harnessChanged: res.harnessChanged,
-                contextMigrated: res.contextMigrated,
-              })
-            : prev,
-        );
-        const nextHarness = state?.harnesses.find((h) => h.id === patch.harnessId);
-        const name = nextHarness?.name || patch.harnessId;
-        pushToast(
-          res.contextMigrated
-            ? `已切换至 ${name}，下一轮会自动携带此前对话摘要`
-            : `已切换至 ${name}`,
-          'success',
-        );
+        pushToast('执行内核在建立会话时确定，本会话内不可更改；如需更换内核，请新建会话', 'error');
         return;
       }
       if (patch.model !== undefined && (patch.model || '') !== (session.model || '')) {
         const res = await api.updateSession(session.id, { model: patch.model });
-        setState((prev) =>
-          prev
-            ? applyEvent(prev, {
-                type: 'session:updated',
-                session: res.session,
-                harnessChanged: false,
-                contextMigrated: res.contextMigrated,
-              })
-            : prev,
-        );
+        setState((prev) => (prev ? applyEvent(prev, { type: 'session:updated', session: res.session }) : prev));
         pushToast(patch.model ? `模型已设为 ${patch.model}` : '已恢复使用 CLI 默认模型', 'success');
       }
     } catch (error) {

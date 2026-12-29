@@ -89,7 +89,7 @@ function NewSessionHome({
                 {availableCount}/{harnesses.length} 可用
               </span>
             </div>
-            <div className="kp-desc">内核是可替换的执行引擎；随时能在会话右上角切换，历史记录完整保留。</div>
+            <div className="kp-desc">内核是可替换的执行引擎。现在选定，发第一条消息后即绑定，本会话内不可更改。</div>
           </div>
           <button type="button" className="probe-btn" onClick={() => void onProbe()} disabled={probing}>
             <RefreshCw size={13} className={probing ? 'spin' : ''} />
@@ -207,13 +207,21 @@ export function ChatPanel({
   const harness = harnesses.find((h) => h.id === harnessId) || null;
   const messages = isDraft ? [] : session?.messages || [];
   const title = isDraft ? '新会话' : session?.title || '会话';
-  const needsContext = !isDraft && Boolean(session?.needsContext);
 
   const unavailable = !harness || !harness.available;
+  /**
+   * A draft can still pick a different kernel; an existing session cannot, so the advice has to
+   * differ. Saying "在右上角重新选择内核" on a locked session would point at a control that no
+   * longer exists — the honest answer there is that this session cannot continue.
+   */
   const disabledReason = !harness
-    ? '当前内核不存在或尚未就绪，请在右上角重新选择内核。'
+    ? isDraft
+      ? '当前内核不存在或尚未就绪，请在右上角重新选择内核。'
+      : '本会话的内核已不存在，无法继续；请新建会话。'
     : !harness.available
-      ? `内核 ${harness.name} 当前不可用：${harness.reason || '未通过检测'}。请在右上角切换其他内核后继续。`
+      ? isDraft
+        ? `内核 ${harness.name} 当前不可用：${harness.reason || '未通过检测'}。请在右上角切换其他内核后继续。`
+        : `内核 ${harness.name} 当前不可用：${harness.reason || '未通过检测'}。执行内核在建立会话时绑定、不可更改，因此本会话暂时无法继续；恢复该内核后可继续使用，或新建会话选择其他内核。`
       : '';
 
   const [input, setInput] = useState('');
@@ -282,7 +290,9 @@ export function ChatPanel({
   };
 
   const placeholder = unavailable
-    ? '当前内核不可用，请先切换内核'
+    ? isDraft
+      ? '当前内核不可用，请先选择内核'
+      : '当前内核不可用，本会话无法继续'
     : running
       ? 'OpenBuddy 正在执行，可点击右侧按钮停止…'
       : '今天帮你做些什么？@ 添加上下文，/调用技能与指令';
@@ -303,7 +313,6 @@ export function ChatPanel({
         harnesses={harnesses}
         isDraft={isDraft}
         running={running}
-        needsContext={needsContext}
         panelOpen={panelOpen}
         onTogglePanel={onTogglePanel}
         onOpenSidebar={onOpenSidebar}

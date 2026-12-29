@@ -2,7 +2,7 @@
 
 **参考 WorkBuddy 的项目 / 会话工作台体验，但把「执行内核」做成可替换适配器的本地 Agent 工作台。**
 
-同一套左侧项目/会话列表、中间对话主面板与可收起的右侧工作台，可以驱动 **OMP**、**Claude Code**、**opencode**、**Codex**，以及内置的离线 **Demo 内核**；会话进行到一半也能切换内核并保留上下文。
+同一套左侧项目/会话列表、中间对话主面板与可收起的右侧工作台，可以驱动 **OMP**、**Claude Code**、**opencode**、**Codex**，以及内置的离线 **Demo 内核**；新建会话时自由挑选内核，选定后该会话的内核固定不变。
 
 > 当前版本：`v0.1.0`（MVP）· 完整设计方案见 [`docs/DESIGN.md`](docs/DESIGN.md)
 
@@ -15,14 +15,14 @@
 - **Worktree 独立工作区**：分组内 `+` 新建任务时可开启「使用 Worktree」并选择基线分支，发送时创建 `workbuddy/<slug>-<8位hex>` 分支与独立目录；失败自动回退为普通任务，任务仍归属原分组；删除时可选择同时清理分支与文件（默认不清理），有未提交改动会红字警告；仓库已注册 worktree 达到 25 个时会弹出一次数量软提醒（6 秒消失，硬上限 50）。
 - **可替换执行内核**：统一的 Harness Adapter 接口屏蔽各 CLI 在命令参数、事件格式、会话续聊上的差异。新增内核只需在 `server/harnesses/` 加一个适配器文件。
 - **内核实时探测**：真实执行 `--version` / `login status`，区分「未安装 / 未登录 / 拒绝访问 / 就绪」；不可用内核在界面中禁用并展示原因。
-- **会话中途切换内核**：转录保留、每条助手消息记录原内核；下一轮自动携带此前的有界对话摘要，顶栏有「上下文待迁移」提示。
+- **内核在建立会话时选定**：草稿态可自由选择内核（首屏卡片或顶栏均可）；发出第一条消息后内核即绑定，顶栏胶囊变为带锁的只读展示，服务端对任何更换尝试返回 `409`。想换内核就新建会话。模型不受此限制，会话内可随时切换。
 - **完整的流式体验**：思考过程（自动折叠）、工具调用卡片（参数 + 实时输出 + 展开详情）、Markdown/GFM 代码高亮与复制、错误卡片、手动停止、tokens / 费用 / 耗时。
 - **WorkBuddy 风格输入面板**：圆角输入卡片内置工具栏——`+` 插入 `@项目路径`、`允许完全访问` 权限说明、状态环、当前模型选择 / 覆盖、语音输入（浏览器支持时），以及空输入浅绿禁用、可取发高亮的圆形发送按钮。
 - **WorkBuddy 风格右侧工作台**：复刻会话页右侧标签页面板——新标签页（打开浏览器 / 查看文件夹 / 查看变更 / 新建临时对话 + **产物**列表）、文件夹浏览与只读预览（Markdown、代码、图片）、Git 变更列表、内置浏览器、临时对话；支持标签页新建 / 关闭 / 切换、拖动调宽、最大化分栏，顶栏按钮与 `Ctrl+Shift+B` 可随时打开或收起，移动端以全屏面板呈现。
 - **本地优先**：默认只监听 `127.0.0.1`，数据保存为 `data/openbuddy.json`；前端构建产物内置字体，不依赖外部 CDN。
 - **桌面 + 移动端响应式**：窄屏自动切换为抽屉式侧栏与单列内核卡片。
 
-| 新会话：选内核 | 内核切换浮层 | 内核管理 |
+| 新会话：选内核 | 草稿态内核选择浮层 | 内核管理 |
 | --- | --- | --- |
 | ![新会话](docs/screenshots/new-session.png) | ![内核切换](docs/screenshots/kernel-popover.png) | ![内核管理](docs/screenshots/kernel-manager.png) |
 
@@ -85,7 +85,7 @@ npm run dev
 | **Codex** | 🟡 Beta | `codex exec --json --skip-git-repo-check -C <cwd> --sandbox workspace-write` | `codex exec resume <thread_id> --json …` | 适配器与解析器单测已完成；本机未登录（`codex login` 后可用） |
 | **Demo 内核** | 🟢 内置 | 进程内 | — | 离线、不调用模型；流式输出 + 真实列目录工具，用于零配置体验与回归测试 |
 
-内核探测在服务启动时并行执行并缓存 20 秒；「内核管理」中可随时重新检测。**仅可用内核**能被选为新会话内核、设为默认或切换目标。
+内核探测在服务启动时并行执行并缓存 20 秒；「内核管理」中可随时重新检测。**仅可用内核**能被选为新会话内核或设为默认；会话建立后内核不再可更换。
 
 ## 项目结构
 
@@ -93,7 +93,7 @@ npm run dev
 openbuddy/
 ├─ server/                 Node.js 本地服务（Express + SSE）
 │  ├─ app.js               REST / SSE / 静态资源组装
-│  ├─ runs.js              RunManager：并发保护、流式聚合、上下文迁移
+│  ├─ runs.js              RunManager：并发保护、流式聚合（旧数据摘要回放）
 │  ├─ store.js             JSON 存储（v2 迁移与备份、原子写、节流落盘、损坏备份；临时会话不持久化）
 │  ├─ schema.js            v2 状态模型：分组 / 文件夹 / 置顶 / 状态 / 会话数量上限常量
 │  ├─ worktree.js          Worktree：探测 / 分支列表 / 创建（含回滚）/ 删除 / 状态
@@ -126,7 +126,7 @@ openbuddy/
 | `npm run dev` | 同时启动后端（4826）与 Vite 前端（5173） |
 | `npm run build` | `tsc --noEmit` 类型检查 + 构建 `web/dist` |
 | `npm start` | 以生产构建启动（单端口 4826，同时提供 API 与前端） |
-| `npm test` | 运行全部后端与解析器测试（213 项） |
+| `npm test` | 运行全部后端与解析器测试（214 项） |
 
 ## 如何接入新的内核
 
@@ -135,7 +135,7 @@ openbuddy/
 3. 在 `server/harnesses/index.js` 的 `adapters` 数组注册。
 4. 在 `tests/parsers.test.js` 增加解析器用例。
 
-接口契约、事件归一化表、上下文迁移语义与各内核命令映射详见 [`docs/DESIGN.md` §5–§6](docs/DESIGN.md)。
+接口契约、事件归一化表、内核绑定规则与各内核命令映射详见 [`docs/DESIGN.md` §5–§6](docs/DESIGN.md)。
 
 ## 测试
 
@@ -143,9 +143,9 @@ openbuddy/
 npm test
 ```
 
-- `tests/parsers.test.js`：OMP / opencode / Claude Code / Codex 四种事件流解析器、上下文迁移摘要、标题生成。
-- `tests/api.test.js`：启动真实 HTTP + SSE 服务，使用隔离的数据目录，覆盖项目创建、草稿等价流程（创建会话 → 发消息）、流式事件、内核切换与上下文迁移、并发保护、停止、持久化、级联删除；以及右侧面板接口——目录浏览、Markdown / 代码 / 图片 / 二进制预览、图片 raw 输出、路径越界防护、git 变更、产物集合、临时会话创建与重启清理。
-- `tests/store.migration.test.js`：v1 → v2 无损迁移、备份与只读降级、移除分组两种语义、移动分组不改 `cwd`。
+- `tests/parsers.test.js`：OMP / opencode / Claude Code / Codex 四种事件流解析器与标题生成。
+- `tests/api.test.js`：启动真实 HTTP + SSE 服务，使用隔离的数据目录，覆盖项目创建、草稿等价流程（创建会话 → 发消息）、流式事件、内核绑定不可更改（含 `409` 与同值 no-op）、并发保护、停止、持久化、级联删除；以及右侧面板接口——目录浏览、Markdown / 代码 / 图片 / 二进制预览、图片 raw 输出、路径越界防护、git 变更、产物集合、临时会话创建与重启清理。
+- `tests/store.migration.test.js`：v1 → v2 无损迁移、备份与只读降级、分组移除两种语义、移动分组不改 `cwd`、旧 `needsContext` 键被剥离。
 - `tests/sidebar.*.test.js`：三分区选择器、拖拽判定、搜索、筛选、批量、状态旗标、分区顺序（均为纯函数单测）。
 - `tests/worktree*.test.js` / `tests/group.editor.test.js` / `tests/session.status.test.js` / `tests/task.hover-card.test.js` / `tests/max-sessions.test.js` / `tests/events.*.test.js`：Worktree 创建 / 回滚 / 删除、分组编辑器与移动、任务状态生命周期、悬停卡、上限文案、SSE 归约白名单审计。
 - `tests/manual/`：真实 Chromium 手动验证脚本（需先 `npm run build` 并安装 `playwright`），对应 `docs/PROJECT_GROUP_ALIGNMENT.md` §10 的验收项。
@@ -164,7 +164,7 @@ npm test
 ## 已知限制与路线图
 
 MVP 暂不包含：逐次工具审批 UI、附件/图片上传、行内 Diff 查看器、文件编辑、终端标签页、手动重命名会话、深色模式、桌面壳。
-P1 / P2 计划（权限策略与审批流、迁移摘要预览、ACP / 长驻协议适配器、插件式内核、桌面打包、远程鉴权等）见 [`docs/DESIGN.md` §12–§13](docs/DESIGN.md)。
+P1 / P2 计划（权限策略与审批流、ACP / 长驻协议适配器、插件式内核、桌面打包、远程鉴权等）见 [`docs/DESIGN.md` §12–§13](docs/DESIGN.md)。
 
 右侧工作台说明：文件夹与预览是**只读**的（`node_modules` 与 `.git` 不列出）；内置浏览器通过 `<iframe>` 嵌入页面，部分站点（如 GitHub、Bing）会拒绝被嵌入，可点击地址栏右侧「在新窗口打开」；临时对话是带 `temporary` 标记的会话，不出现在左侧列表，关闭标签页即删除，服务重启时也会自动清理。
 

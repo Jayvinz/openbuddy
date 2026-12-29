@@ -24,7 +24,6 @@ const task = (id, status, updatedAt, extra = {}) => ({
   status,
   harnessId: 'mock',
   model: null,
-  needsContext: false,
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt,
   messages: [],

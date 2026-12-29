@@ -115,3 +115,44 @@ test('the server\'s sessionMeta and the client\'s SessionMeta agree', () => {
   const neverSent = metaFields.filter((f) => !serverFields.includes(f));
   assert.deepEqual(neverSent, [], `client declares fields the server never sends: ${neverSent.join(', ')}`);
 });
+
+/**
+ * `GET /api/state` is the *other* wire path, and it does not go through `sessionMeta()`: it
+ * returns `store.listSessions()`, i.e. the raw in-memory records. The tests above all audit
+ * `SessionMeta`, so they are blind to a field that only ever appears on the full record —
+ * which is exactly how `handleConfirmed` came to be serialised without being declared anywhere
+ * on the client.
+ *
+ * The fix is deliberately a whitelist rather than "add the field to `Session`": these are
+ * server-internal bookkeeping values the UI never reads, and spraying them onto the client type
+ * would give them a false air of being contract. Anything genuinely new has to be declared here
+ * with a reason, so an accidental leak is a test failure instead of a silent payload change.
+ */
+test('the /api/state session shape adds only known server-internal fields', () => {
+  const SERVER_INTERNAL = new Set(['handle', 'handleConfirmed']);
+
+  const storeSrc = fs.readFileSync('server/store.js', 'utf8');
+  const created = storeSrc.match(/const session = \{([\s\S]*?)\n    \};/)?.[1] ?? '';
+  // Shorthand properties (`harnessId,`) are used where the variable name already matches, so the
+  // pattern has to accept a line that ends right after the identifier.
+  const createdFields = [...created.matchAll(/^\s{6}([A-Za-z_][A-Za-z0-9_]*)(?::|,)/gm)].map((m) => m[1]);
+
+  assert.ok(createdFields.length > 10, `parsed ${createdFields.length} createSession fields`);
+
+  const undeclared = createdFields.filter((f) => !sessionFields.includes(f) && !SERVER_INTERNAL.has(f));
+  assert.deepEqual(
+    undeclared,
+    [],
+    `createSession writes fields the client's Session does not declare: ${undeclared.join(', ')}`,
+  );
+
+  // The reverse direction: a client field that creation never writes would start as `undefined`
+  // on every fresh session, which is a different bug but the same shape.
+  const notCreated = sessionFields.filter((f) => !createdFields.includes(f));
+  assert.deepEqual(notCreated, [], `client declares fields createSession never writes: ${notCreated.join(', ')}`);
+
+  // No removed field may linger in the runtime record.
+  for (const gone of ['needsContext']) {
+    assert.ok(!createdFields.includes(gone), `${gone} was removed from the model but is still written`);
+  }
+});

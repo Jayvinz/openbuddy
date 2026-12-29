@@ -12,7 +12,7 @@ WorkBuddy 一类产品把「选一个本地项目 → 在项目里开会话 → 
 OpenBuddy 想验证一个不同的假设：
 
 1. **界面与内核解耦**：项目、会话、转录、流式事件与界面属于 OpenBuddy；推理、工具调用和真实执行交给外部 harness（CLI）。
-2. **内核可随时更换**：一个会话在任意两轮之间可以切换内核，历史消息一条不丢，下一轮自动把此前的对话摘要交给新内核。
+2. **内核在会话建立时绑定**：新建会话（草稿态）可以自由挑选内核；一旦发出第一条消息、会话落盘，该会话的内核就固定下来，之后不再更改。想换内核就新建会话。
 3. **内核可扩展**：新增一个 harness 只需要实现一个适配器文件，不改界面、不改存储、不改事件协议。
 4. **本地优先**：默认只监听 `127.0.0.1`，所有数据落在本机 JSON 文件里，不依赖任何云端数据库。
 
@@ -21,7 +21,7 @@ OpenBuddy 想验证一个不同的假设：
 - 左侧：类似 WorkBuddy 的**项目 / 会话管理列表**；每个项目带 **`+` 按钮**，点击即在该项目下开始一个新会话（草稿态）。
 - 右侧：**会话对话主面板**——流式文本、思考过程、工具调用卡片、Markdown 代码高亮、错误 / 停止状态、用量与耗时。
 - 内核：`omp`、`Claude Code`、`opencode`、`Codex` 四个真实 CLI 适配器，加一个零配置的离线 `Demo 内核`。
-- 内核切换：会话顶栏下拉切换内核，输入面板右下角切换 / 覆盖模型；切换时保留转录并迁移上下文。
+- 内核选择：新建会话时在顶栏或首屏卡片选定内核，输入面板右下角切换 / 覆盖模型；**会话建立后内核不可更改**，模型仍可随时切换。
 - 项目 / 会话 CRUD、内核探测与默认内核设置、桌面与移动端响应式布局。
 
 ### 非目标（本 MVP 不做）
@@ -85,17 +85,18 @@ OpenBuddy 想验证一个不同的假设：
 
 > 为什么是「草稿」而不是点 `+` 立刻建会话：避免大量空会话污染列表，同时允许用户在发送第一条消息前先挑选内核与模型。新建项目成功后也会直接进入该项目的草稿态。
 
-### 2.3 核心流程：会话中途切换内核
+### 2.3 核心流程：内核在建立会话时确定，之后不可更改
 
-1. 会话右上角的内核胶囊按钮（如 `◉ OMP ⌄`）打开切换浮层。
-2. 浮层列出全部内核：`已验证 / Beta / 离线演示` 标签、版本、不可用原因；不可用项禁用。
-3. 选择另一个可用内核后：
-   - 转录（`messages`）保持不变，每条助手消息保留自己当时的 `harnessId / kernelName / model`；
-   - 会话切换 `harnessId`，重置原生会话 `handle`；
-   - 如果已有历史消息，设置 `needsContext = true`，顶栏出现「上下文待迁移」徽标；
-   - 模型覆盖清空（不同内核的模型名不通用）。
-4. 下一轮发送时，服务端从转录中提取**有界历史摘要**（最近消息优先，最多约 5.2k 字符）作为前缀交给新内核；成功后 `needsContext = false`。
-5. 运行期间禁止切换内核（后端 `409`、前端按钮禁用），避免中断中的回合被换壳。
+1. 草稿态（尚未落盘的「新会话」）是**唯一**可以挑选内核的地方：首屏内核卡片、或顶栏内核胶囊（如 `◉ OMP ⌄`）都能打开内核列表。
+2. 列表列出全部内核：`已验证 / Beta / 离线演示` 标签、版本、不可用原因；不可用项禁用。
+3. 发送第一条消息时才真正建立会话，`harnessId` 随之写入并**固定**。
+4. 会话建立后，顶栏内核胶囊变为只读状态（带锁图标）：显示当前内核，不再展开列表。服务端同样强制——`PATCH /api/sessions/:id` 携带与当前不同的 `harnessId` 一律返回 `409`，脚本与第三方客户端也无法绕过。
+5. 想换内核只有一个出口：**新建会话**。原会话的转录、原生句柄、用量记录都留在原内核下，不会被改写。
+6. 模型覆盖（`model`）不受此限制，可在会话内随时切换。
+
+> 为什么锁死：一条转录归属于产出它的内核。允许中途换壳意味着历史消息的 `harnessId / kernelName` 与当前内核长期不一致，只能靠摘要回放来"缝合"上下文，得不偿失。把内核当作会话的身份属性，语义更简单，也让每条助手消息的内核标注成为可信的证据链。
+
+> 迁移机制已完全移除：`needsContext`、`buildReplayContext`、`contextMigrated` 与顶栏的「上下文待迁移」徽标都不再存在。旧数据文件里残留的 `needsContext` 键会在加载时被迁移逻辑剥掉（见 §7）。
 
 ---
 
@@ -104,7 +105,7 @@ OpenBuddy 想验证一个不同的假设：
 | 概念 | 说明 |
 | --- | --- |
 | **Project** | 对应本机一个工作目录。会话的内核进程 `cwd` 即该项目路径。移除项目不删除本地文件。 |
-| **Session** | 属于一个项目，有一份消息转录，同一时刻只绑定一个**当前内核**（`harnessId`）与可选的模型覆盖（`model`）。 |
+| **Session** | 属于一个项目，有一份消息转录，**在建立时绑定唯一内核**（`harnessId`，之后不可更改）与可选的模型覆盖（`model`）。 |
 | **Message** | `user` 或 `assistant`。助手消息包含 `content`、`thinking`、`toolCalls[]`、`status`、`usage`、`durationMs`、`error`、`harnessId / kernelName / model`。 |
 | **Run** | 一次「用户消息 → 内核进程 → 流式事件 → 落盘」的执行回合。同一会话同一时间只允许一个 Run（`409` 保护）。 |
 | **Harness / Kernel** | 执行内核适配器。OpenBuddy 用统一接口屏蔽各 CLI 在命令行参数、输出格式、会话续聊上的差异。 |
@@ -118,7 +119,7 @@ OpenBuddy 想验证一个不同的假设：
 ```mermaid
 flowchart LR
   subgraph Browser["浏览器 · React 18 + Vite"]
-    UI["Sidebar / ChatPanel / Topbar<br/>KernelSwitcher / Modals"]
+    UI["Sidebar / ChatPanel / Topbar<br/>KernelPicker（仅草稿）/ Modals"]
     RED["applyEvent()<br/>纯函数事件归约"]
     UI <--> RED
   end
@@ -126,7 +127,7 @@ flowchart LR
   subgraph Server["Node.js 本地服务 · Express · 127.0.0.1:4826"]
     API["REST API"]
     SSE["SSE /api/events"]
-    RM["RunManager<br/>并发保护 · 流式聚合 · 上下文迁移"]
+    RM["RunManager<br/>并发保护 · 流式聚合"]
     ST["Store<br/>data/openbuddy.json 原子写"]
     REG["Harness Registry<br/>探测缓存 · 默认内核选择"]
     API --> RM
@@ -172,7 +173,7 @@ openbuddy/
 ├─ server/
 │  ├─ index.js               # 启动入口（端口 / 优雅退出）
 │  ├─ app.js                 # 组装 Express、SSE、REST、静态资源（可测试导出）
-│  ├─ runs.js                # RunManager + 上下文迁移 buildReplayContext
+│  ├─ runs.js                # RunManager：并发保护、流式聚合、事件归一
 │  ├─ store.js               # JSON 存储与数据校验（temporary 会话不持久化）
 │  ├─ workspace.js           # 右侧面板：目录 / 文件预览 / 图片 raw / git 状态 / 产物
 │  ├─ util.js                # ID / 标题 / 用量归一化 / HttpError
@@ -194,7 +195,7 @@ openbuddy/
 │     ├─ styles.css          # 设计令牌 + 全部组件样式（含响应式）
 │     └─ components/         # Sidebar / ChatPanel / Topbar / MessageList / RightPanel / ...
 ├─ tests/
-│  ├─ parsers.test.js        # 4 个解析器 + 上下文迁移 + 标题
+│  ├─ parsers.test.js        # 4 个解析器 + 标题生成
 │  └─ api.test.js            # 真实 HTTP + SSE 的端到端流程 + 右侧面板接口（Mock 内核）
 ├─ docs/DESIGN.md
 ├─ data/openbuddy.json       # 运行时生成（已 gitignore）
@@ -229,13 +230,13 @@ interface HarnessAdapter {
 
 interface TurnContext {
   sessionId: string;
-  prompt: string;             // 实际传给内核的文本（可能带上下文迁移前缀）
+  prompt: string;             // 实际传给内核的文本（当前等于 rawPrompt）
   rawPrompt: string;          // 用户本轮原始输入
   cwd: string;                // 项目工作目录
   projectName: string;
   model: string;              // 模型覆盖，空串表示使用 CLI 默认
   handle: string | null;      // 当前会话在该内核下的原生会话句柄
-  resumable: boolean;         // 当前 handle 已被本内核某次运行确认为真实存在的原生会话（切换内核后重置为 false）
+  resumable: boolean;         // 当前 handle 已被本内核某次运行确认为真实存在的原生会话
   signal: AbortSignal;        // 用户点击停止时触发，适配器负责 kill 进程树
   emit: {
     text(delta: string): void;
@@ -280,7 +281,7 @@ interface TurnContext {
 | **Codex** | `codex exec --json --skip-git-repo-check -C <cwd> --sandbox workspace-write [-m m] <prompt>` | `codex exec resume <thread_id> --json --skip-git-repo-check [-m m] <prompt>` | 首次回合由 `thread.started.thread_id` 回填 | **beta**：按 `codex exec --json` 事件实现并有解析器单测；本机未登录，界面显示不可用原因 |
 | **Demo 内核** | 进程内实现 | 无原生续聊 | 无 | **demo**：离线可用的回归测试内核 |
 
-> 模型覆盖参数原样传递给 CLI（`--model` / `-m`），留空则完全交给各 CLI 自己的默认模型配置。切换内核时模型覆盖会自动清空。
+> 模型覆盖参数原样传递给 CLI（`--model` / `-m`），留空则完全交给各 CLI 自己的默认模型配置。模型覆盖不影响内核绑定，会话内可随时修改。
 
 ### 5.4 探测与可用性
 
@@ -301,63 +302,47 @@ interface TurnContext {
 
 ---
 
-## 6. 内核切换与上下文迁移
+## 6. 内核绑定规则
 
 ### 6.1 状态机
 
 ```
-          PATCH /api/sessions/:id { harnessId: B }   (仅空闲时允许)
- Session ───────────────────────────────────────────────► harnessId = B
-   harnessId = A                                             handle = B.createHandle()
-   handle = hA                                               needsContext = messages.length > 0
-   needsContext = false                                      model = null（除非同时显式传入）
-                                                            转录 messages 不变
+POST /api/sessions { projectId, harnessId }        ← 唯一可以写入 harnessId 的入口
+ Session ─────────────────────────────────────────► harnessId = A（此后不可变）
+                                                      handle = A.createHandle()
 
- 下一轮 run.start():
-   needsContext && history 非空
-     → buildReplayContext(history) 作为前缀拼进 prompt
-     → 适配器 spawn 内核 B
-     → 成功 / 被用户停止且拿到 handle：needsContext = false
-     → 失败：needsContext 保持 true（下次仍会携带摘要）
+PATCH /api/sessions/:id { harnessId: B }   B ≠ A
+  → 409「执行内核在建立会话时确定，本会话内不可更改；如需更换内核，请新建会话」
+  → 会话任何字段都不被修改（harnessId / handle / messages 全部原样）
+
+PATCH /api/sessions/:id { harnessId: A }   回显当前值
+  → 200，视为 no-op（响应体只有 session）
+
+PATCH /api/sessions/:id { model | title | pinned | projectId | archived | unread }
+  → 正常生效；只有 model 会影响下一轮（运行中仍返回 409）
 ```
 
-### 6.2 迁移摘要规则（`buildReplayContext`）
+### 6.2 为什么是同值 no-op 而不是一律拒绝
 
-- 输入：本轮之前的所有消息（不含刚插入的 user 与 assistant 占位）。
-- 只取 `role = user` 的文本与「有内容且没有 `error`」的助手文本；跳过空消息与失败回合。
-- 从最新消息往前收集，单条最多 900 字符，总量预算约 5,200 字符；超出预算时丢弃更早的消息。
-- 助手消息标注其原内核名：`助手（OMP）：…` / `助手（Demo 内核）：…`。
-- 包装为明确指令：
-
-```
-[OpenBuddy 上下文迁移]
-这个会话此前由其他内核处理。下面是从 OpenBuddy 转录中提取的历史摘要，请把它当作已经发生的对话上下文，
-继续完成用户的新消息，不要重复历史内容，也不要复述本说明。
-
-用户：…
-助手（OMP）：…
-
-[历史结束]
-
----
-
-用户的新消息：
-<本轮输入>
-```
+前端在改标题 / 移动分组时会带上完整的配置对象（包含 `harnessId`）。若把「字段存在」当成「想改」，正常的产品操作会被误判为违规；若静默忽略，脚本调用者会以为切换成功了。所以规则定在**值**上：与当前一致就放行，不一致就 `409`。
 
 ### 6.3 设计取舍
 
 | 方案 | 取舍 |
 | --- | --- |
-| **每个内核各存一份原生会话，切回时恢复** | 需要把切换期间其他内核产生的消息补进旧内核的原生会话；各 CLI 的「注入历史」能力不一致，容易造成上下文错位。MVP 不采用。 |
-| **切换即重置原生 handle + 一次性回放摘要**（采用） | 语义简单、可预测、对所有内核一致；代价是摘要截断（只回放最近约 5.2k 字符）且不包含工具输出细节。 |
-| **每次发送都把全量转录作为 prompt** | 不依赖 CLI 原生会话，但 token 成本高且会丢失工具调用链。仅作为切换后的补充手段。 |
+| **内核随会话固定**（采用） | 转录归属清晰，每条消息的内核标注可信；不需要摘要回放拼接上下文；代价是想换内核必须新建会话，历史无法"搬"到新内核下。 |
+| **中途切换 + 一次性回放摘要**（已彻底移除） | 语义直观，但历史消息的内核与当前内核长期不一致，只能靠有界摘要缝补，工具调用链必然丢失。相关代码（`buildReplayContext` / `needsContext` / `contextMigrated`）已删除。 |
+| **每个内核各存一份原生会话，切回时恢复** | 需要把切换期间其他内核产生的消息补进旧内核的原生会话；各 CLI 的「注入历史」能力不一致，容易造成上下文错位。不采用。 |
 
-### 6.4 可观察性
+### 6.4 每轮的 prompt
 
-- 顶栏在 `needsContext = true` 时显示「上下文待迁移」徽标；切换成功的 Toast 会说明「下一轮会自动携带此前对话摘要」。
-- 每条助手消息头部展示其内核胶囊与模型，转录本身即内核归属的证据链。
-- Demo 内核会在回复中显示「上下文：已收到跨内核迁移的历史摘要 / 本会话新开始」，可用于无成本验证切换行为（集成测试正是这样断言）。
+因为内核从不漂移，`RunManager` 交给适配器的 `prompt` **就是用户本轮输入本身**——没有前缀、没有摘要拼接、没有分隔符。`rawPrompt` 与 `prompt` 目前恒等，前者保留给需要"原样输入"（如统计 token、回显）的适配器。
+
+### 6.5 可观察性
+
+- 顶栏内核胶囊在会话建立后带锁图标，`title` 说明「执行内核在建立会话时选定，本会话内不可更改」。
+- 每条助手消息头部展示其内核胶囊与模型；因为内核不再漂移，转录本身就是内核归属的证据链。
+- 会话内核不可用时（CLI 被卸载 / 未登录），会话页提示「本会话暂时无法继续」，而不是引导用户去切换。
 
 ---
 
@@ -369,7 +354,7 @@ interface TurnContext {
 > [`PROJECT_GROUP_ALIGNMENT.md` §2](PROJECT_GROUP_ALIGNMENT.md)；v1 文件首次加载时自动备份为
 > `openbuddy.json.v1-backup-<时间戳>` 后迁移，备份失败则只读运行。
 
-存储位置：`<repo>/data/openbuddy.json`（可用 `OPENBUDDY_DATA_DIR` 覆盖）。写入采用「临时文件 + rename」的原子替换；流式输出期间每 350ms 节流落盘，关键状态（创建、启动 / 结束回合、切换内核等）立即落盘。若文件损坏，会重命名为 `openbuddy.json.corrupt-<timestamp>` 并以空状态启动，不静默丢弃。
+存储位置：`<repo>/data/openbuddy.json`（可用 `OPENBUDDY_DATA_DIR` 覆盖）。写入采用「临时文件 + rename」的原子替换；流式输出期间每 350ms 节流落盘，关键状态（创建、启动 / 结束回合等）立即落盘。若文件损坏，会重命名为 `openbuddy.json.corrupt-<timestamp>` 并以空状态启动，不静默丢弃。
 
 ```jsonc
 {
@@ -389,10 +374,9 @@ interface TurnContext {
       "id": "ses_1df449d017fa",
       "projectId": "prj_562e2b464646",
       "title": "先用一句话说明 OpenBuddy 的定位，然后只回…",
-      "harnessId": "omp",
+      "harnessId": "omp",           // 建立会话时写入，此后不可更改（§6）
       "model": null,
       "handle": "uuid-or-provider-session-id",
-      "needsContext": false,
       "temporary": false,             // 仅右侧面板临时对话为 true；不进入左侧列表，重启时清理
       "createdAt": "…",
       "updatedAt": "…",
@@ -459,8 +443,8 @@ interface TurnContext {
 | `POST` | `/api/projects` | `{ path, name? }`；相对路径基于工作区根目录，缺失目录自动 `mkdir -p`；同目录重复 `409` |
 | `PATCH` | `/api/projects/:id` | `{ name }` 重命名 |
 | `DELETE` | `/api/projects/:id` | 移除项目及其会话（先停止相关运行中的 Run），不删除磁盘文件 |
-| `POST` | `/api/sessions` | `{ projectId, harnessId?, model?, temporary? }`；未指定内核用默认内核；校验内核可用；按需 `createHandle()`；`temporary: true` 用于右侧面板临时对话 |
-| `PATCH` | `/api/sessions/:id` | `{ title?, harnessId?, model? }`；运行中返回 `409`；切换内核执行 §6 语义 |
+| `POST` | `/api/sessions` | `{ projectId, harnessId?, model?, temporary? }`；**唯一可指定内核的入口**；未指定时用默认内核；校验内核可用；按需 `createHandle()`；`temporary: true` 用于右侧面板临时对话 |
+| `PATCH` | `/api/sessions/:id` | `{ title?, harnessId?, model?, pinned?, projectId?, archived?, unread? }`；运行中（改 model 等）返回 `409`；`harnessId` 只接受与当前相同的值（否则 `409`，见 §6） |
 | `DELETE` | `/api/sessions/:id` | 删除会话（运行中先停止） |
 | `POST` | `/api/sessions/:id/messages` | `{ content }`；返回 `202 { runId, sessionId, messageId }`，实际执行异步进行 |
 | `POST` | `/api/sessions/:id/stop` | 中止当前 Run；无运行任务返回 `404` |
@@ -520,7 +504,7 @@ toasts[] / probing
 ```
 
 - **渲染优先级**：`activeSession`（且其项目存在）→ `ChatPanel(session)`；否则 `draft`（且项目存在）→ `ChatPanel(draft)`；否则 `WelcomeView`。
-- `ChatPanel` 的 `key`：已有会话为 `session:<id>`，草稿为 `draft:<projectId>`。**草稿的 key 不含 `harnessId`**，因此在卡片或顶栏切换内核不会清空用户正在输入的内容。
+- `ChatPanel` 的 `key`：已有会话为 `session:<id>`，草稿为 `draft:<projectId>`。**草稿的 key 不含 `harnessId`**，因此在卡片或顶栏改选内核不会清空用户正在输入的内容。
 - 切换会话 / 草稿时组件重挂载，输入框与滚动位置自然重置；运行中的会话切走再切回，靠 `state.activeRuns` 与 SSE 持续合并恢复完整现场。
 - 草稿发送：`createSession → 本地 applyEvent(session:created) → setActiveSessionId → sendMessage`；之后由 SSE 的 `run:start` 接管消息呈现。
 - 配置分发：`onConfigure({harnessId?, model?})` 对草稿是纯本地更新；对已有会话调用 `PATCH /api/sessions/:id` 并把响应再喂给 `applyEvent`。
@@ -538,7 +522,7 @@ toasts[] / probing
 
 ### 9.3 对话主面板（`ChatPanel`）
 
-- **顶栏（`Topbar`）**：标题、草稿 / 上下文待迁移 / 运行中徽标；项目名 + 等宽字体完整路径；右侧内核胶囊按钮。
+- **顶栏（`Topbar`）**：标题、草稿 / 运行中徽标；项目名 + 等宽字体完整路径；右侧内核胶囊——草稿态是可展开的选择器，会话建立后变为带锁的只读展示。
   - 内核浮层：说明文案、全部内核选项（不可用项禁用并显示原因），底部提示「模型在输入框右下角切换」。
   - 运行中内核按钮禁用（后端同样会拒绝）。
 - **新会话主页**：Logo、`NEW SESSION · 项目名`、大标题、路径说明、内核卡片网格（3 列，含第 6 张「接入自定义内核」说明卡）、三条快捷提示词（点击填入输入框并聚焦）、自动批准安全提示。
@@ -549,7 +533,7 @@ toasts[] / probing
   - **工具卡片**：工具图标、名称、单行参数摘要、状态图标（运行旋转 / 成功 / 失败 / 停止）；运行中且折叠时显示底部渐隐的实时输出尾部；点击展开参数 JSON 与完整输出（最大高度 230px 可滚动）；出错自动展开。
   - **Markdown**：GFM 表格 / 列表 / 引用 / 链接；代码块使用 `highlight.js`（github-dark-dimmed），带复制按钮；流式期间正文末尾有闪烁光标。
   - **等待状态**：三点动画 + 文案随阶段变化（等待内核 / 思考中 / 正在执行工具）。
-  - **错误卡片**：内核名 + 原文错误（可滚动）+ 排查提示（登录 / 额度 / 切换内核）。
+  - **错误卡片**：内核名 + 原文错误（可滚动）+ 排查提示（登录 / 额度 / 新建会话）。
   - **停止**：`已手动停止` 胶囊；助手消息 `status = stopped`。
   - **元信息行**：总 tokens（悬停显示输入 / 输出 / 缓存读取）、费用（仅 >0 时）、耗时。
   - 自动滚动：用户接近底部（<140px）时随内容增长自动跟随；用户上翻后停止跟随并出现「回到底部」按钮。
@@ -610,24 +594,22 @@ toasts[] / probing
    - Claude Code：`--dangerously-skip-permissions`
    - Codex：`--sandbox workspace-write`（沙箱内自动执行）
    这些标志意味着内核可读写项目文件并运行 shell 命令，无需逐次确认。界面在输入区、空状态与欢迎页均持续提示「工具自动批准」。
-4. **上下文迁移即提示词拼接**：`buildReplayContext` 把历史消息拼进新内核的 prompt。历史内容可能包含不可信文本；同时不同内核的系统提示 / 工具集不同，迁移后的行为可能变化。MVP 通过明确分隔符、指示语与长度上限降低风险；更严格的做法见路线图（结构化消息注入 / 人工审阅摘要）。
-5. **停止机制**：`POST /stop` 触发 `AbortSignal` → 适配器 `killTree`（Windows 使用 `taskkill /T /F` 终止进程树），并确保会话回到可继续状态。
-6. **数据**：转录以明文 JSON 保存在本机 `data/openbuddy.json`；模型凭据由各 CLI 自己管理，OpenBuddy 不读取、不存储 API Key。
-7. **路径校验**：`POST /api/projects` 拒绝文件路径、重复目录（Windows 下大小写不敏感比较）、空路径；消息长度上限 60,000 字符，请求体上限 1MB。
-8. **右侧工作台文件访问**：`tree / file / raw` 只接受项目内相对路径，拒绝 `..`、绝对路径与盘符，并对符号链接解析真实路径后再校验一次；`raw` 只允许图片 MIME 并附 `CSP sandbox`；所有文件视图为**只读**。内置浏览器由 `iframe` 以 `sandbox` 属性加载外部页面，外部站点无法读取本地页面上下文。
+4. **停止机制**：`POST /stop` 触发 `AbortSignal` → 适配器 `killTree`（Windows 使用 `taskkill /T /F` 终止进程树），并确保会话回到可继续状态。
+5. **数据**：转录以明文 JSON 保存在本机 `data/openbuddy.json`；模型凭据由各 CLI 自己管理，OpenBuddy 不读取、不存储 API Key。
+6. **路径校验**：`POST /api/projects` 拒绝文件路径、重复目录（Windows 下大小写不敏感比较）、空路径；消息长度上限 60,000 字符，请求体上限 1MB。
+7. **右侧工作台文件访问**：`tree / file / raw` 只接受项目内相对路径，拒绝 `..`、绝对路径与盘符，并对符号链接解析真实路径后再校验一次；`raw` 只允许图片 MIME 并附 `CSP sandbox`；所有文件视图为**只读**。内置浏览器由 `iframe` 以 `sandbox` 属性加载外部页面，外部站点无法读取本地页面上下文。
 
 ### 建议的下一步安全能力（P1）
 
 - 每个会话可选「只读 / 工作区写入 / 自动执行」策略，映射到各 CLI 的权限参数，并在工具调用前增加审批事件（`tool:approval_required`）。
 - 将写入类与命令类工具调用纳入可审计的操作日志。
 - 远程模式启用一次性 Token / 会话鉴权，并限制可访问的工作区根目录。
-- 对迁移摘要做长度 + 内容提示加固，或改为由目标内核自己的会话导入能力接管。
 
 ---
 
 ## 11. 验证状态
 
-### 11.1 自动化测试（`npm test`，213 项全部通过）
+### 11.1 自动化测试（`npm test`，214 项全部通过）
 
 > 分组 / 任务管理相关的测试（存储迁移、侧栏规则、Worktree、SSE 白名单审计等）见 README「测试」一节与 [`PROJECT_GROUP_ALIGNMENT.md`](PROJECT_GROUP_ALIGNMENT.md) §10；下面只列 v0.1.0 时期的解析器与主流程用例。
 
@@ -637,13 +619,13 @@ toasts[] / probing
 - opencode：增长文本去重、对同一 part 重复事件不重复输出、工具 running→completed、跨 step 用量累加、`error` 事件。
 - Claude Code：`stream_event` 增量、`assistant.tool_use` 与 `user.tool_result` 配对、`result` 用量与费用、非流式兜底、错误 result。
 - Codex：`thread.started`、`command_execution` 工具生命周期、`agent_message`、`turn.completed` 用量、`turn.failed`。
-- `buildReplayContext` 预算裁剪、错误消息跳过、内核名标注；`deriveTitle`。
+- `deriveTitle` 的标题截断与换行折叠。
 
 `tests/api.test.js`（真实 HTTP + SSE，隔离临时数据目录与工作区）
 
 - 启动探测、SSE 连接；项目相对路径创建 / 自动建目录 / 重复 409 / 文件路径 400。
 - 会话创建、Mock 回合流式完成、标题生成、工具与用量断言、SSE 事件序列与增量拼接一致性。
-- 内核切换：转录保留、handle 重置、`needsContext` 语义；下一轮回复确认收到迁移摘要。
+- 内核绑定：`PATCH` 携带不同 `harnessId` 返回 `409` 且不修改任何字段；同值回显返回 `200` 且响应体只有 `session`；被拒后转录保持不变。
 - 并发发送 409、停止运行、空消息 400、空闲停止 404。
 - 设置默认内核、空会话删除、重启后数据恢复、删除项目级联删除会话但保留磁盘文件。
 - 右侧面板接口：目录树排序与隐藏项、relative 路径解析、Markdown / 文本 / 二进制 / 图片预览与 `raw` 字节一致、非图片 `raw` 415、路径越界 400、缺失 404、git 状态与 numstat、产物集合（会话工具文件 + 未提交文件）、临时会话创建 / 删除 / 重启后不恢复。
@@ -660,7 +642,7 @@ toasts[] / probing
 
 ### 11.3 界面检查
 
-使用 Playwright（本机 Chrome，无头模式）在 1440×900 与 390×844 两种视口下检查了：会话主面板、内核切换浮层、项目 `+` 新建会话主页、Demo 工具卡片展开、内核管理弹窗、新建项目弹窗、移动端会话页与侧栏抽屉。
+使用 Playwright（本机 Chrome，无头模式）在 1440×900 与 390×844 两种视口下检查了：会话主面板、草稿态内核选择浮层、项目 `+` 新建会话主页、Demo 工具卡片展开、内核管理弹窗、新建项目弹窗、移动端会话页与侧栏抽屉。
 
 右侧工作台端到端检查（22 项全部通过）：桌面默认展开、顶栏开关提示与 `Ctrl+Shift+B` 开关、文件夹浏览与面包屑、Markdown 相对图片解析、图片预览、Git 变更列表、标签页新建 / 切换 / 关闭与相邻选中、浏览器内嵌加载、临时对话创建 → 发送 → 侧栏隐藏 → 关闭标签页删除临时会话、最大化 / 还原、拖动调宽；移动端（390×844）面板全屏覆盖且无横向溢出、可正常打开目录并收起；控制台无报错。
 
@@ -671,7 +653,7 @@ toasts[] / probing
 ### P1（体验与安全补齐）
 
 - **权限策略与审批流**：只读 / 工作区写入 / 自动执行三档；统一的工具审批卡片（批准 / 拒绝 / 本会话内总是允许），并按内核映射权限参数。
-- **迁移前的摘要预览**：切换内核时展示即将注入的历史摘要，可编辑 / 排除某条，再确认迁移。
+- **旧数据迁移清理**：为锁定生效前切换过内核的会话提供一次性提示与（可选）手动触发摘要回放。
 - **附件与多模态输入**：图片、文件粘贴；按内核能力映射为 `@file` 或 `--image` / `-f`。
 - **工作台增强**：行内 Diff 查看器（在现有 Git 变更列表上展开 patch）、终端标签页、文件编辑与保存、产物按会话精确归因。
 - **内核配置面板**：每个内核的默认模型、额外参数、环境变量（凭据仍由 CLI 管理或存入系统钥匙串，不落 JSON 明文）。
@@ -691,13 +673,13 @@ toasts[] / probing
 ## 13. 已知限制
 
 1. 流式过程没有逐 token 的持久化检查点：若服务在回合中途崩溃，重启后该助手消息可能停留在 `streaming` 状态（前端可通过 `activeRuns` 为空识别，但目前不自动修复）。MVP 依赖正常退出与 `store.persist` 的 350ms 节流。
-2. 同一会话只能串行运行一个回合；运行中无法发送下一条消息或切换内核。
+2. 同一会话只能串行运行一个回合；运行中无法发送下一条消息或修改影响下一轮的设置。
 3. 流式 Markdown 在代码块尚未闭合时可能出现短暂的样式闪烁，这是边生成边渲染的正常现象。
-4. 迁移摘要按字符预算截断，不感知各模型的真实上下文窗口。
-5. 会话与项目的排序依赖 ISO 时间字符串；同一毫秒内的创建顺序可能不稳定（不影响功能）。
-6. Codex 适配器尚未在已登录环境完成端到端实测，成熟度标为 Beta。Claude Code 适配器依赖 CLI 自身的模型配置：若要改用其他模型，需修改 `~/.claude/settings.json`（或通过 shell 环境变量）指向对应网关——OpenBuddy 的模型覆盖只透传 `--model`，而当前 commandcode 套餐会拒绝 `claude-*` 系列模型，故保持与 OMP 相同的 `deepseek/deepseek-v4.1-flash`。
-7. 单文件 JSON 存储适合本地单用户与数百个会话；更大规模应切换 SQLite 等嵌入式数据库。
-8. 没有清理草稿的显式按钮：草稿只存在于前端内存，切换会话、刷新页面或删除项目都会使其消失。
+4. 执行内核在会话建立时锁定，无法在会话内更换；换内核需要新建会话，旧转录不会随之迁移。
+6. 会话与项目的排序依赖 ISO 时间字符串；同一毫秒内的创建顺序可能不稳定（不影响功能）。
+7. Codex 适配器尚未在已登录环境完成端到端实测，成熟度标为 Beta。Claude Code 适配器依赖 CLI 自身的模型配置：若要改用其他模型，需修改 `~/.claude/settings.json`（或通过 shell 环境变量）指向对应网关——OpenBuddy 的模型覆盖只透传 `--model`，而当前 commandcode 套餐会拒绝 `claude-*` 系列模型，故保持与 OMP 相同的 `deepseek/deepseek-v4.1-flash`。
+8. 单文件 JSON 存储适合本地单用户与数百个会话；更大规模应切换 SQLite 等嵌入式数据库。
+9. 没有清理草稿的显式按钮：草稿只存在于前端内存，切换会话、刷新页面或删除项目都会使其消失。
 9. 右侧工作台的文件 / 产物视图是只读的，且产物列表是启发式的（会话工具调用的路径参数 + 项目未提交文件），并非精确的「本次会话新生成文件」；预览支持 ≤1 MB 文本与常见图片，二进制文件不展示内容。
 10. 内置浏览器依赖 `iframe`：真实产品中禁止被嵌入的站点（GitHub、Bing、多数需要登录的站点）会显示空白，只能在新窗口打开；地址栏未实现历史前进 / 后退、Cookie 隔离或下载。
 11. 右侧面板标签页与宽度只在当前浏览器本地记忆 UI 偏好，不随项目 / 会话持久化到服务端；切换项目会重置为「新标签页」。临时对话关闭标签页即删除，不做归档。

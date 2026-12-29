@@ -373,12 +373,15 @@ export function migrateStateToV2(parsed) {
       const projectId = owner ? session.projectId : null;
       const fallbackCwd = owner ? primaryFolderPath(owner) : null;
       const worktree = normalizeWorktreeInfo(session.worktree);
+      // The `...session` spread carries a stale `needsContext` along from a data file written by
+      // an older build; the field is gone from the model, so drop it explicitly instead of letting
+      // an unknown key ride through every read.
+      const { needsContext: _legacyNeedsContext, ...rest } = session;
       return {
         model: null,
         handle: null,
-        needsContext: false,
         messages: [],
-        ...session,
+        ...rest,
         projectId,
         status: normalizeSessionStatus(session.status),
         // A worktree task always runs in its own checkout, even if `cwd` was edited by hand.

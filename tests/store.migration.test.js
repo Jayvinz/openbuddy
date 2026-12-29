@@ -424,3 +424,27 @@ test('pure migration is deterministic for an already-v2 state', () => {
   const again = migrateStateToV2(v2.state);
   assert.deepEqual(again.state, v2.state);
 });
+
+/**
+ * The kernel is bound at creation (docs §2.3), so the cross-kernel replay seed `needsContext` was
+ * removed from the model. A data file written by an older build still carries the key, and the
+ * migration spreads the raw session — without an explicit drop it would ride along on every read
+ * and quietly resurrect a field the whole codebase no longer understands.
+ */
+test('a legacy needsContext key does not survive migration', () => {
+  const migrated = migrateStateToV2({
+    version: SCHEMA_VERSION,
+    settings: { defaultHarnessId: 'mock' },
+    projects: [
+      { id: 'p1', name: 'One', path: '/tmp/one', folders: [{ path: '/tmp/one', primary: true }], sortOrder: 0, createdAt: '2024-01-01T00:00:00.000Z', updatedAt: '2024-01-01T00:00:00.000Z' },
+    ],
+    sessions: [
+      { id: 's1', projectId: 'p1', title: 'S', harnessId: 'mock', cwd: '/tmp/one', needsContext: true, createdAt: '2024-01-01T00:00:00.000Z', updatedAt: '2024-01-01T00:00:00.000Z', messages: [] },
+    ],
+  });
+
+  const session = migrated.state.sessions[0];
+  assert.equal(session.id, 's1');
+  assert.equal('needsContext' in session, false, 'the legacy key is stripped, not passed through');
+  assert.equal(session.handle, null, 'other defaults are still applied');
+});

@@ -32,3 +32,4 @@ data directory and removes it afterwards; screenshots land in `.tmp-manual/shots
 | `verify-create-group.mjs` | 「新建分组」 opens the full editor, folder list + primary switch, creates the group and enters a new draft |
 | `verify-wrapup-ui.mjs` | Section order and empty states, default-expanded groups, count while collapsed, `hideOtherSectionsInRecent` toggle, 16-folder cap disabled state |
 | `verify-worktree-warning.mjs` | Worktree count soft reminder: exact warning copy with the hard limit as denominator, 25 threshold vs a 24-worktree control, count refresh when the picker reopens, 6s auto-dismiss, once per repo per draft |
+| `verify-kernel-lock.mjs` | Kernel binding: the draft still opens the picker and states the rule, the session chip is read-only (no popover, click does nothing, tooltip explains), and the API refuses a different `harnessId` with `409` while echoing the current one stays a `200` no-op |

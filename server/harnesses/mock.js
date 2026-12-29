@@ -48,8 +48,7 @@ export const mockHarness = {
   },
 
   async run(turn) {
-    const { cwd, projectName, rawPrompt, prompt, signal, emit } = turn;
-    const contextMigrated = String(prompt || '').startsWith('[OpenBuddy 上下文迁移]');
+    const { cwd, projectName, rawPrompt, signal, emit } = turn;
     const thinking =
       '正在以离线模式处理这条消息。先查看项目目录，确认工作区结构，然后给出一条可验证的演示回复——整个过程不会访问网络或调用模型。';
     for (const piece of chunkText(thinking, 7)) {
@@ -84,10 +83,10 @@ export const mockHarness = {
 
 - **项目**：\`${projectName}\`
 - **工作目录**：\`${cwd}\`
-- **上下文**：${contextMigrated ? '已收到跨内核迁移的历史摘要' : '本会话新开始'}
+- **内核**：Demo 内核（会话建立时绑定，本会话内不可更改）
 - **你的消息**：${safePrompt || '（空）'}
 
-> 想体验真实执行能力，请在右上角把内核切换为 **OMP**、**opencode** 或其他本机可用的内核。切换后历史记录会保留，下一轮会自动携带此前上下文。
+> 想体验真实执行能力，请在**新建会话**时把内核选为 **OMP**、**opencode** 或其他本机可用的内核。执行内核在建立会话时绑定，本会话内不可更改。
 
 \`\`\`json
 { "kernel": "demo", "streaming": true, "toolCalls": 1, "offline": true }

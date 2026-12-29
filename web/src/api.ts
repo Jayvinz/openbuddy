@@ -129,6 +129,7 @@ export const api = {
     id: string,
     payload: {
       title?: string;
+      /** Only accepted when it equals the session's bound kernel — see docs §6. */
       harnessId?: string;
       model?: string | null;
       projectId?: string | null;
@@ -139,10 +140,10 @@ export const api = {
       unread?: boolean;
     },
   ) =>
-    request<{ session: SessionMeta; harnessChanged: boolean; contextMigrated: boolean }>(
-      `/api/sessions/${encodeURIComponent(id)}`,
-      { method: 'PATCH', body: JSON.stringify(payload) },
-    ),
+    request<{ session: SessionMeta }>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
 
   /**
    * `deleteWorktree` defaults to false: deleting a task must not destroy uncommitted code

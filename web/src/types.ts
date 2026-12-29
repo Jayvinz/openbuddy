@@ -102,7 +102,6 @@ export interface Session {
   harnessId: string;
   model: string | null;
   handle?: string | null;
-  needsContext: boolean;
   temporary?: boolean;
   cwd?: string | null;
   worktree?: WorktreeInfo | null;
@@ -123,7 +122,6 @@ export interface SessionMeta {
   status: SessionStatus;
   harnessId: string;
   model: string | null;
-  needsContext: boolean;
   temporary?: boolean;
   cwd?: string | null;
   worktree?: WorktreeInfo | null;

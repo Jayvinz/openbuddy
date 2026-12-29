@@ -1,45 +1,6 @@
 import path from 'node:path';
-import { HttpError, capText, deriveTitle, newId, normalizeUsage, nowIso, truncate } from './util.js';
+import { HttpError, capText, deriveTitle, newId, normalizeUsage, nowIso } from './util.js';
 import { getAdapter, getCachedStatus } from './harnesses/index.js';
-
-const REPLAY_TOTAL_BUDGET = 5200;
-const REPLAY_PER_MESSAGE = 900;
-
-/**
- * Build a bounded transcript digest used when a session switches kernels mid-conversation.
- * The new kernel receives this as context on its first turn, then continues with its own native session.
- */
-export function buildReplayContext(history) {
-  const entries = [];
-  let used = 0;
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const msg = history[i];
-    if (!msg) continue;
-    let line = '';
-    if (msg.role === 'user') {
-      line = `用户：${truncate(String(msg.content || '').trim(), REPLAY_PER_MESSAGE)}`;
-    } else if (msg.role === 'assistant') {
-      const text = String(msg.content || '').trim();
-      if (!text || msg.error) continue;
-      const who = msg.kernelName || msg.harnessId || '其他内核';
-      line = `助手（${who}）：${truncate(text, REPLAY_PER_MESSAGE)}`;
-    }
-    if (!line) continue;
-    if (used + line.length > REPLAY_TOTAL_BUDGET && entries.length > 0) break;
-    entries.push(line);
-    used += line.length;
-  }
-  if (!entries.length) return '';
-  entries.reverse();
-  return [
-    '[OpenBuddy 上下文迁移]',
-    '这个会话此前由其他内核处理。下面是从 OpenBuddy 转录中提取的历史摘要，请把它当作已经发生的对话上下文，继续完成用户的新消息，不要重复历史内容，也不要复述本说明。',
-    '',
-    entries.join('\n\n'),
-    '',
-    '[历史结束]',
-  ].join('\n');
-}
 
 function formatError(error) {
   const message = String(error?.message || error || '未知错误').trim();
@@ -174,14 +135,6 @@ export class RunManager {
     const { session, assistantMessage, controller } = active;
     const sessionId = session.id;
     const messageId = assistantMessage.id;
-    const history = session.messages.slice(0, -2);
-    let migrated = Boolean(session.needsContext) && history.length > 0;
-    let prompt = rawPrompt;
-    if (migrated) {
-      const replay = buildReplayContext(history);
-      if (replay) prompt = `${replay}\n\n---\n\n用户的新消息：\n${rawPrompt}`;
-      else migrated = false;
-    }
 
     const emit = {
       text: (delta) => {
@@ -257,16 +210,18 @@ export class RunManager {
 
     const turn = {
       sessionId,
-      prompt,
+      // The kernel is bound at creation (docs §2.3), so the prompt is always exactly what the
+      // user typed — there is no cross-kernel replay to prepend.
+      prompt: rawPrompt,
       rawPrompt,
       cwd,
       project: project ? { id: project.id, name: project.name, path: project.path } : null,
       projectName: project ? project.name : path.basename(cwd) || '未归组',
       model: session.model || '',
       handle: session.handle || null,
-      // True only when a previous run of the current kernel actually established its native
-      // session (kernel switch resets this), so adapters that need `--resume` for existing
-      // sessions can tell a first turn apart from a continuation.
+      // True only when a previous run actually established this session's native conversation,
+      // so adapters that need `--resume` for existing sessions can tell a first turn apart from
+      // a continuation.
       resumable: Boolean(session.handle) && Boolean(session.handleConfirmed),
       signal: controller.signal,
       emit,
@@ -289,10 +244,8 @@ export class RunManager {
       if (aborted) {
         assistantMessage.status = 'stopped';
         if (!assistantMessage.content) assistantMessage.content = '_已手动停止，本次运行没有产生文本输出。_';
-        if (session.handle) session.needsContext = false;
       } else {
         assistantMessage.status = 'done';
-        session.needsContext = false;
         if (!assistantMessage.content && assistantMessage.toolCalls.length === 0) {
           assistantMessage.content = '_内核已完成本次运行，但没有返回文本内容。_';
         }
@@ -302,7 +255,6 @@ export class RunManager {
         aborted = true;
         assistantMessage.status = 'stopped';
         if (!assistantMessage.content) assistantMessage.content = '_已手动停止，本次运行没有产生文本输出。_';
-        if (session.handle) session.needsContext = false;
       } else {
         assistantMessage.status = 'error';
         assistantMessage.error = formatError(error);

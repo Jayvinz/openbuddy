@@ -22,7 +22,6 @@ const task = (id, title, overrides = {}) => ({
   projectId: 'g1',
   harnessId: 'mock',
   model: null,
-  needsContext: false,
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
   messages: [],

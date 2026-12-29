@@ -20,7 +20,6 @@ const baseSession = {
   harnessId: 'omp',
   model: 'x',
   status: 'completed',
-  needsContext: false,
   temporary: false,
   cwd: '/tmp/a',
   worktree: null,
@@ -41,7 +40,7 @@ const stateOf = (session) => ({
 });
 
 const applyMeta = (session, meta) =>
-  applyEvent(stateOf(session), { type: 'session:updated', session: meta, harnessChanged: false, contextMigrated: false })
+  applyEvent(stateOf(session), { type: 'session:updated', session: meta })
     .sessions[0];
 
 test('every mutable field survives a session:updated event', () => {
@@ -52,7 +51,6 @@ test('every mutable field survives a session:updated event', () => {
     harnessId: 'mock',
     model: null,
     status: 'failed',
-    needsContext: true,
     temporary: true,
     cwd: '/tmp/b',
     worktree: { worktreePath: '/tmp/wt', taskBranch: 'workbuddy/x' },

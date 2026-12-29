@@ -475,7 +475,7 @@ export function Composer({
                       </p>
                     ) : null}
                     <p className="model-hint">
-                      原样传给内核的 <code>--model</code> / <code>-m</code>；留空跟随 CLI 默认模型，切换内核时会自动清空。
+                      原样传给内核的 <code>--model</code> / <code>-m</code>；留空跟随 CLI 默认模型，本会话内可随时切换。
                     </p>
                     {modelOverride ? (
                       <button

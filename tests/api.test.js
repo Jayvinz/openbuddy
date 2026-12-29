@@ -142,7 +142,8 @@ test('API + mock kernel: projects, sessions, SSE streaming, kernel switch, stop,
     const a1 = done1.messages[1];
     assert.equal(a1.role, 'assistant');
     assert.match(a1.content, /Demo 内核已收到消息/);
-    assert.match(a1.content, /本会话新开始/);
+    assert.match(a1.content, /内核.*Demo 内核/, 'the reply states the bound kernel');
+    assert.doesNotMatch(a1.content, /历史摘要|上下文迁移/, 'a first turn never carries a replay prefix');
     assert.equal(a1.kernelName, 'Demo 内核');
     assert.equal(a1.error, null);
     assert.equal(a1.toolCalls.length, 1);
@@ -173,22 +174,33 @@ test('API + mock kernel: projects, sessions, SSE streaming, kernel switch, stop,
     const deltas = events.filter((e) => e.type === 'assistant:delta' && e.sessionId === session.id).map((e) => e.delta).join('');
     assert.equal(deltas, a1.content);
 
-    // ---- kernel switch semantics: preserves transcript, resets handle, replays context on next turn ----
-    const raw = server.store.getSession(session.id);
-    raw.harnessId = 'omp';
-    raw.handle = 'old-native-handle';
-    raw.needsContext = false;
-    server.store.persist();
+    /**
+     * ---- kernel binding: chosen at creation, immutable afterwards (docs §2.3) ----
+     * The kernel is not a per-turn preference; it defines what produced the transcript, so the
+     * only accepted PATCH is the one that echoes the current id back. Everything else is a 409 —
+     * including a *valid, available* kernel, which is the case a UI-only lock would let through.
+     */
+    const beforeLock = server.store.getSession(session.id);
+    assert.equal(beforeLock.harnessId, 'mock');
 
-    const switched = await api(base, 'PATCH', `/api/sessions/${session.id}`, { harnessId: 'mock' });
-    assert.equal(switched.status, 200);
-    assert.equal(switched.data.harnessChanged, true);
-    assert.equal(switched.data.contextMigrated, true);
-    assert.equal(server.store.getSession(session.id).handle, null);
-    assert.equal(server.store.getSession(session.id).messages.length, 2);
+    const switchAway = await api(base, 'PATCH', `/api/sessions/${session.id}`, { harnessId: 'omp' });
+    assert.equal(switchAway.status, 409);
+    assert.match(switchAway.data.error, /建立会话|不可更改/);
 
     const unknownSwitch = await api(base, 'PATCH', `/api/sessions/${session.id}`, { harnessId: 'nope' });
-    assert.equal(unknownSwitch.status, 400);
+    assert.equal(unknownSwitch.status, 409, 'an unknown kernel is refused by the same rule, not a 400');
+
+    const locked = server.store.getSession(session.id);
+    assert.equal(locked.harnessId, 'mock', 'the kernel survives a rejected switch');
+    assert.equal(locked.messages.length, 2, 'the transcript is untouched');
+    assert.equal('needsContext' in locked, false, 'the legacy migration flag is gone from the model');
+
+    // Echoing the current kernel is a no-op, not an error: the UI sends unrelated patches with
+    // the id included, and those must keep working.
+    const echo = await api(base, 'PATCH', `/api/sessions/${session.id}`, { harnessId: 'mock', title: '改个标题' });
+    assert.equal(echo.status, 200);
+    assert.equal(echo.data.session.title, '改个标题');
+    assert.deepEqual(Object.keys(echo.data).sort(), ['session'], 'the response carries only the session');
 
     const second = await api(base, 'POST', `/api/sessions/${session.id}/messages`, { content: '刚才聊了什么？' });
     assert.equal(second.status, 202);
@@ -198,11 +210,13 @@ test('API + mock kernel: projects, sessions, SSE streaming, kernel switch, stop,
         const cur = s.data.sessions.find((x) => x.id === session.id);
         return cur && cur.messages.length === 4 && cur.messages[3].status === 'done' ? cur : null;
       },
-      { label: 'second mock turn after kernel switch' },
+      { label: 'second mock turn on the same kernel' },
     );
-    assert.match(done2.messages[3].content, /已收到跨内核迁移的历史摘要/);
+    // The kernel never changed, so the native handle carries the conversation and the prompt is
+    // exactly what the user typed: no replay prefix, no migration note in the reply.
+    assert.match(done2.messages[3].content, /Demo 内核已收到消息/);
+    assert.doesNotMatch(done2.messages[3].content, /历史摘要|上下文迁移/);
     assert.equal(done2.messages[3].harnessId, 'mock');
-    assert.equal(done2.needsContext, false);
     assert.equal(done2.messages.length, 4);
 
     // ---- concurrent turn guard ----
@@ -259,7 +273,9 @@ test('API + mock kernel: projects, sessions, SSE streaming, kernel switch, stop,
       assert.ok(restoredSession, 'session should survive a restart');
       assert.equal(restoredSession.messages.length, 6);
       assert.equal(restoredSession.messages[1].content, a1.content);
-      assert.equal(restoredSession.title, '请介绍一下这个项目的基本情况');
+      // The title says the first message unless renamed; the rename above intentionally changed it,
+    // so the restart assertion checks the *renamed* value (persistence, not the auto-title rule).
+    assert.equal(restoredSession.title, '改个标题');
 
       // ---- removing a group KEEPS its tasks (WorkBuddy semantics) and never touches files ----
       const deleted = await api(second_server.url, 'DELETE', `/api/projects/${project.id}`);

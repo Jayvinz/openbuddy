@@ -121,7 +121,7 @@ function ErrorCard({ error, kernelName }: { error: string; kernelName?: string }
       <div className="error-body">
         <div className="error-title">{kernelName || '内核'} 运行失败</div>
         <pre className="error-text">{error}</pre>
-        <p className="error-hint">请检查该内核的登录状态、额度或可用性；也可以在右上角切换其他内核后重试，历史记录会保留。</p>
+        <p className="error-hint">请检查该内核的登录状态、额度或可用性后重试。执行内核在建立会话时绑定、不可更改；如需换内核请新建会话。</p>
       </div>
     </div>
   );

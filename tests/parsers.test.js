@@ -4,7 +4,6 @@ import { createOmpParser } from '../server/harnesses/omp.js';
 import { createOpencodeParser } from '../server/harnesses/opencode.js';
 import { createClaudeParser } from '../server/harnesses/claude.js';
 import { createCodexParser } from '../server/harnesses/codex.js';
-import { buildReplayContext } from '../server/runs.js';
 import { deriveTitle } from '../server/util.js';
 
 function recorder() {
@@ -221,24 +220,6 @@ test('codex parser: agent messages, command execution tools and usage', () => {
   const p2 = createCodexParser({ emit: p2rec.emit, setHandle: p2rec.setHandle });
   p2.handleEvent({ type: 'turn.failed', error: { message: 'not logged in' } });
   assert.equal(p2.finish().fatalError, 'not logged in');
-});
-
-test('replay context keeps recent history within budget and skips errored replies', () => {
-  const history = [
-    { role: 'user', content: '第一个问题' },
-    { role: 'assistant', content: '第一个回答', harnessId: 'omp', kernelName: 'OMP' },
-    { role: 'assistant', content: '失败但无内容', error: 'boom' },
-    { role: 'user', content: '第二个问题' },
-    { role: 'assistant', content: 'x'.repeat(3000), kernelName: 'Demo 内核' },
-  ];
-  const replay = buildReplayContext(history);
-  assert.match(replay, /^\[OpenBuddy 上下文迁移\]/);
-  assert.match(replay, /第一个问题/);
-  assert.match(replay, /助手（OMP）：第一个回答/);
-  assert.doesNotMatch(replay, /boom/);
-  assert.ok(replay.length < 2400, 'oldest entries should be dropped to respect the budget');
-  assert.ok(replay.indexOf('第二个问题') > replay.indexOf('第一个问题'));
-  assert.equal(buildReplayContext([{ role: 'assistant', error: 'x', content: '' }]), '');
 });
 
 test('deriveTitle produces a compact single-line title', () => {

@@ -456,20 +456,16 @@ export async function createOpenBuddyServer({
       if (!session) throw new HttpError(404, '会话不存在');
       const body = req.body || {};
       const patch = {};
-      let harnessChanged = false;
 
+      /**
+       * The execution kernel is bound at creation time and is **immutable** afterwards
+       * (docs §2.3): a task is defined by the kernel that runs it, so re-pointing a live
+       * transcript at a different CLI would silently rewrite what produced it. Sending the
+       * same id back is a no-op (the UI echoes its current selection on unrelated patches);
+       * anything else is refused here so the rule holds for scripts too, not just the UI.
+       */
       if (body.harnessId !== undefined && body.harnessId !== session.harnessId) {
-        const harnesses = await probeAll();
-        const pub = harnesses.find((h) => h.id === body.harnessId);
-        const adapter = getAdapter(body.harnessId);
-        if (!pub || !adapter) throw new HttpError(400, `未知内核：${body.harnessId}`);
-        if (!pub.available) throw new HttpError(409, `内核 ${pub.name} 当前不可用：${pub.reason || '未通过检测'}`);
-        session.harnessId = pub.id;
-        session.handle = adapter.createHandle ? adapter.createHandle() : null;
-        session.handleConfirmed = false;
-        session.needsContext = session.messages.length > 0;
-        if (body.model === undefined) session.model = null;
-        harnessChanged = true;
+        throw new HttpError(409, '执行内核在建立会话时确定，本会话内不可更改；如需更换内核，请新建会话');
       }
       if (body.title !== undefined) patch.title = body.title;
       if (body.model !== undefined) patch.model = normalizeModel(body.model);
@@ -481,16 +477,8 @@ export async function createOpenBuddyServer({
       // count as activity.
       if (body.archived !== undefined) {
         const updated = store.setSessionArchived(session.id, Boolean(body.archived));
-        publish('session:updated', {
-          session: store.sessionMeta(updated),
-          harnessChanged: false,
-          contextMigrated: Boolean(updated.needsContext),
-        });
-        res.json({
-          session: store.sessionMeta(updated),
-          harnessChanged: false,
-          contextMigrated: Boolean(updated.needsContext),
-        });
+        publish('session:updated', { session: store.sessionMeta(updated) });
+        res.json({ session: store.sessionMeta(updated) });
         return;
       }
 
@@ -501,28 +489,20 @@ export async function createOpenBuddyServer({
        */
       if (body.unread !== undefined) {
         const updated = store.setSessionUnread(session.id, Boolean(body.unread));
-        publish('session:updated', {
-          session: store.sessionMeta(updated),
-          harnessChanged: false,
-          contextMigrated: false,
-        });
-        res.json({ session: store.sessionMeta(updated), harnessChanged: false, contextMigrated: false });
+        publish('session:updated', { session: store.sessionMeta(updated) });
+        res.json({ session: store.sessionMeta(updated) });
         return;
       }
 
       /**
-       * Everything below changes how the *next* run starts (harness, model, context), so a live
-       * run must not be re-pointed underneath itself. Archive and unread returned above on purpose:
-       * neither touches the running turn, and both are things a user does *while* reading a task.
+       * Everything below changes how the *next* run starts (model), so a live run must not be
+       * re-pointed underneath itself. Archive and unread returned above on purpose: neither
+       * touches the running turn, and both are things a user does *while* reading a task.
        */
-      if (runs.isRunning(session.id)) throw new HttpError(409, '会话正在运行，请先停止后再切换内核或修改设置');
+      if (runs.isRunning(session.id)) throw new HttpError(409, '会话正在运行，请先停止后再修改设置');
       const updated = store.updateSession(session.id, patch);
-      publish('session:updated', {
-        session: store.sessionMeta(updated),
-        harnessChanged,
-        contextMigrated: Boolean(updated.needsContext),
-      });
-      res.json({ session: store.sessionMeta(updated), harnessChanged, contextMigrated: Boolean(updated.needsContext) });
+      publish('session:updated', { session: store.sessionMeta(updated) });
+      res.json({ session: store.sessionMeta(updated) });
     }),
   );
 
@@ -601,11 +581,7 @@ export async function createOpenBuddyServer({
         try {
           if (action === 'archive') {
             const updated = store.setSessionArchived(id, true);
-            publish('session:updated', {
-              session: store.sessionMeta(updated),
-              harnessChanged: false,
-              contextMigrated: Boolean(updated.needsContext),
-            });
+            publish('session:updated', { session: store.sessionMeta(updated) });
           } else {
             const removed = store.deleteSession(id);
             publish('session:deleted', removed);

@@ -33,7 +33,6 @@ function mergeMeta(session: Session, meta?: SessionMeta | null): Session {
     status: meta.status ?? session.status,
     harnessId: meta.harnessId ?? session.harnessId,
     model: meta.model === undefined ? session.model : meta.model,
-    needsContext: meta.needsContext === undefined ? session.needsContext : meta.needsContext,
     temporary: meta.temporary === undefined ? session.temporary : meta.temporary,
     cwd: meta.cwd === undefined ? session.cwd : meta.cwd,
     worktree: meta.worktree === undefined ? session.worktree : meta.worktree,
