@@ -1,11 +1,25 @@
-import type { ActiveRun, AppState, Message, Project, ServerEvent, Session, SessionMeta, ToolCall } from './types';
+import type {
+  ActiveRun,
+  AppState,
+  Message,
+  PinnedRef,
+  Project,
+  ServerEvent,
+  Session,
+  SessionMeta,
+  SidebarSettings,
+  ToolCall,
+} from './types';
 
 function sortSessions(sessions: Session[]): Session[] {
   return [...sessions].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
 }
 
 function sortProjects(projects: Project[]): Project[] {
-  return [...projects].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return [...projects].sort((a, b) => {
+    const bySort = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+    return bySort !== 0 ? bySort : String(a.createdAt).localeCompare(String(b.createdAt));
+  });
 }
 
 function mergeMeta(session: Session, meta?: SessionMeta | null): Session {
@@ -13,11 +27,25 @@ function mergeMeta(session: Session, meta?: SessionMeta | null): Session {
   return {
     ...session,
     title: meta.title ?? session.title,
-    projectId: meta.projectId ?? session.projectId,
+    // `projectId` may legitimately become null (moved out of a group), so only an absent
+    // field means "unchanged" — `??` would swallow the null.
+    projectId: meta.projectId === undefined ? session.projectId : meta.projectId,
+    status: meta.status ?? session.status,
     harnessId: meta.harnessId ?? session.harnessId,
     model: meta.model === undefined ? session.model : meta.model,
     needsContext: meta.needsContext === undefined ? session.needsContext : meta.needsContext,
     temporary: meta.temporary === undefined ? session.temporary : meta.temporary,
+    cwd: meta.cwd === undefined ? session.cwd : meta.cwd,
+    worktree: meta.worktree === undefined ? session.worktree : meta.worktree,
+    pinned: meta.pinned === undefined ? session.pinned : meta.pinned,
+    pinOrder: meta.pinOrder === undefined ? session.pinOrder : meta.pinOrder,
+    archivedAt: meta.archivedAt === undefined ? session.archivedAt : meta.archivedAt,
+    /**
+     * `unread` must be in this list or it is silently dropped on *every* metadata update — the
+     * field exists on the session, the server sends it, and the merge throws it away. That failure
+     * mode is invisible until something reads the flag back.
+     */
+    unread: meta.unread === undefined ? session.unread : meta.unread,
     createdAt: meta.createdAt ?? session.createdAt,
     updatedAt: meta.updatedAt ?? session.updatedAt,
   };
@@ -71,12 +99,19 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
     case 'project:deleted': {
       const projectId = String(evt.projectId || '');
       const removedIds = new Set<string>(Array.isArray(evt.sessionIds) ? (evt.sessionIds as string[]) : []);
+      const detachedIds = new Set<string>(
+        Array.isArray(evt.detachedSessionIds) ? (evt.detachedSessionIds as string[]) : [],
+      );
       const activeRuns = { ...prev.activeRuns };
       for (const id of removedIds) delete activeRuns[id];
       return {
         ...prev,
         projects: prev.projects.filter((p) => p.id !== projectId),
-        sessions: prev.sessions.filter((s) => s.projectId !== projectId && !removedIds.has(s.id)),
+        // Sessions that survived the removal are detached into "recent"; everything else that
+        // pointed at the group is gone.
+        sessions: prev.sessions
+          .filter((s) => !removedIds.has(s.id) || detachedIds.has(s.id))
+          .map((s) => (detachedIds.has(s.id) ? { ...s, projectId: null } : s)),
         activeRuns,
       };
     }
@@ -203,6 +238,45 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
       const activeRuns = removeActiveRun(prev.activeRuns, sid);
       return activeRuns === prev.activeRuns ? prev : { ...prev, activeRuns };
     }
+    case 'projects:reordered': {
+      const order = Array.isArray(evt.projects) ? (evt.projects as { id: string; sortOrder: number }[]) : [];
+      if (order.length === 0) return prev;
+      const byId = new Map(order.map((item) => [item.id, Number(item.sortOrder) || 0]));
+      // A group drag also flips the sort mode to manual; without this the sidebar would keep
+      // sorting by activity and the drag would appear to be undone.
+      const sidebar = evt.settings && typeof evt.settings === 'object'
+        ? (evt.settings as { sidebar?: SidebarSettings }).sidebar
+        : undefined;
+      return {
+        ...prev,
+        projects: sortProjects(
+          prev.projects.map((p) => {
+            const next = byId.get(p.id);
+            return next === undefined ? p : { ...p, sortOrder: next };
+          }),
+        ),
+        settings: sidebar ? { ...prev.settings, sidebar } : prev.settings,
+      };
+    }
+    case 'pinned:changed': {
+      // The whole pinned sequence is renumbered server-side on every pin/reorder, so the client
+      // must adopt the payload wholesale instead of guessing local positions.
+      const projects = Array.isArray(evt.projects) ? (evt.projects as PinnedRef[]) : [];
+      const sessions = Array.isArray(evt.sessions) ? (evt.sessions as PinnedRef[]) : [];
+      const projectMap = new Map(projects.map((p) => [p.id, p]));
+      const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+      return {
+        ...prev,
+        projects: prev.projects.map((p) => {
+          const next = projectMap.get(p.id);
+          return next ? { ...p, pinned: next.pinned, pinOrder: next.pinOrder } : p;
+        }),
+        sessions: prev.sessions.map((s) => {
+          const next = sessionMap.get(s.id);
+          return next ? { ...s, pinned: next.pinned, pinOrder: next.pinOrder } : s;
+        }),
+      };
+    }
     case 'harnesses:updated': {
       const harnesses = evt.harnesses;
       if (!Array.isArray(harnesses)) return prev;
@@ -210,7 +284,36 @@ export function applyEvent(prev: AppState, evt: ServerEvent): AppState {
     }
     case 'settings:updated': {
       if (!evt.settings || typeof evt.settings !== 'object') return prev;
-      return { ...prev, settings: { ...prev.settings, ...(evt.settings as { defaultHarnessId: string }) } };
+      const next = evt.settings as {
+        defaultHarnessId?: string;
+        sidebar?: SidebarSettings;
+        worktreeRoot?: string | null;
+        worktreeLimit?: number;
+      };
+      // Flipping into manual mode rewrites every group's `sortOrder`; those values ride along so
+      // the local list keeps the exact order the user was looking at (docs §3.6).
+      const frozen = Array.isArray(evt.projects) ? (evt.projects as { id: string; sortOrder: number }[]) : [];
+      const frozenById = new Map(frozen.map((item) => [item.id, Number(item.sortOrder)]));
+      return {
+        ...prev,
+        projects:
+          frozen.length === 0
+            ? prev.projects
+            : sortProjects(
+                prev.projects.map((p) =>
+                  frozenById.has(p.id) ? { ...p, sortOrder: frozenById.get(p.id) as number } : p,
+                ),
+              ),
+        settings: {
+          ...prev.settings,
+          // Undefined means "unchanged"; `worktreeRoot` is legitimately `null`, so it must be
+          // copied through a key check rather than `??`.
+          ...(next.defaultHarnessId !== undefined ? { defaultHarnessId: next.defaultHarnessId } : {}),
+          ...(next.sidebar !== undefined ? { sidebar: next.sidebar } : {}),
+          ...(next.worktreeRoot !== undefined ? { worktreeRoot: next.worktreeRoot } : {}),
+          ...(next.worktreeLimit !== undefined ? { worktreeLimit: next.worktreeLimit } : {}),
+        },
+      };
     }
     default:
       return prev;

@@ -1,144 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { Check, FolderPlus, Layers, RefreshCw, Star } from 'lucide-react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { Check, Layers, RefreshCw, Star } from 'lucide-react';
 import type { Harness, Project } from '../types';
 import { cleanVersion, errorMessage } from '../format';
 import { KernelGlyph, MaturityBadge } from './Kernel';
 import { Modal } from './Modal';
-
-export function NewProjectModal({
-  open,
-  onClose,
-  workspaceRoot,
-  existingCount,
-  onCreate,
-}: {
-  open: boolean;
-  onClose: () => void;
-  workspaceRoot: string;
-  existingCount: number;
-  onCreate: (payload: { name?: string; path: string }) => Promise<void>;
-}) {
-  const [name, setName] = useState('');
-  const [pathValue, setPathValue] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    setName('');
-    setPathValue('');
-    setError(null);
-    setSubmitting(false);
-  }, [open]);
-
-  const sep = workspaceRoot.includes('\\') ? '\\' : '/';
-  const root = workspaceRoot.replace(/[\\/]+$/, '');
-  const examplePath = `${root}${sep}playground${sep}demo`;
-
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (submitting) return;
-    const trimmedPath = pathValue.trim();
-    if (!trimmedPath) {
-      setError('请填写工作目录，或点击下方「使用当前工作区」。');
-      return;
-    }
-    setSubmitting(true);
-    setError(null);
-    try {
-      await onCreate({ name: name.trim() || undefined, path: trimmedPath });
-    } catch (err) {
-      setError(errorMessage(err));
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <Modal
-      open={open}
-      onClose={() => {
-        if (!submitting) onClose();
-      }}
-      title="新建项目"
-      subtitle="一个项目对应本机的一个工作目录，会话会在该目录中运行。"
-      width={540}
-    >
-      <form className="form-stack" onSubmit={submit}>
-        <div className="field">
-          <label htmlFor="project-name">项目名称</label>
-          <input
-            id="project-name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            placeholder="可选，留空则使用文件夹名"
-            maxLength={60}
-            autoComplete="off"
-          />
-        </div>
-
-        <div className="field">
-          <label htmlFor="project-path">工作目录</label>
-          <input
-            id="project-path"
-            className="mono-input"
-            value={pathValue}
-            onChange={(event) => setPathValue(event.target.value)}
-            placeholder="绝对路径，或相对工作区根目录的路径"
-            spellCheck={false}
-            autoComplete="off"
-          />
-          <div className="quick-paths">
-            <button
-              type="button"
-              className="quick-chip"
-              onClick={() => setPathValue(workspaceRoot)}
-              title={workspaceRoot}
-            >
-              使用当前工作区
-            </button>
-            <button
-              type="button"
-              className="quick-chip"
-              onClick={() => {
-                setPathValue(examplePath);
-                if (!name.trim()) setName('demo-playground');
-              }}
-              title={examplePath}
-            >
-              新建示例目录
-            </button>
-          </div>
-          <p className="field-hint">
-            目录不存在时会自动创建；相对路径基于工作区根目录解析。
-            {existingCount > 0 ? ' 同一目录不能重复添加为项目。' : ''}
-          </p>
-        </div>
-
-        <div className="form-callout">
-          <FolderPlus size={15} />
-          <span>
-            内核将在该目录内读写文件并执行命令；移除项目只会删除 OpenBuddy 中的会话记录，不会删除本地文件。
-          </span>
-        </div>
-
-        {error ? (
-          <div className="form-error" role="alert">
-            {error}
-          </div>
-        ) : null}
-
-        <div className="form-actions">
-          <button type="button" className="btn-secondary" onClick={onClose} disabled={submitting}>
-            取消
-          </button>
-          <button type="submit" className="btn-primary" disabled={submitting}>
-            {submitting ? '正在创建…' : '创建项目'}
-          </button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
 
 export function KernelManagerModal({
   open,
@@ -326,6 +191,8 @@ export function ConfirmDialog({
   description,
   confirmLabel,
   tone = 'danger',
+  extra,
+  disabled = false,
   onClose,
   onConfirm,
 }: {
@@ -334,6 +201,9 @@ export function ConfirmDialog({
   description: string;
   confirmLabel: string;
   tone?: 'danger' | 'primary';
+  /** Extra content between the copy and the buttons (e.g. the Worktree cleanup checkbox). */
+  extra?: ReactNode;
+  disabled?: boolean;
   onClose: () => void;
   onConfirm: () => Promise<void> | void;
 }) {
@@ -343,7 +213,7 @@ export function ConfirmDialog({
   }, [open]);
 
   const handleConfirm = async () => {
-    if (busy) return;
+    if (busy || disabled) return;
     setBusy(true);
     try {
       await onConfirm();
@@ -355,6 +225,7 @@ export function ConfirmDialog({
   return (
     <Modal open={open} onClose={() => !busy && onClose()} title={title} width={460}>
       <p className="confirm-text">{description}</p>
+      {extra}
       <div className="form-actions">
         <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>
           取消
@@ -363,7 +234,7 @@ export function ConfirmDialog({
           type="button"
           className={tone === 'danger' ? 'btn-danger' : 'btn-primary'}
           onClick={() => void handleConfirm()}
-          disabled={busy}
+          disabled={busy || disabled}
         >
           {busy ? '处理中…' : confirmLabel}
         </button>

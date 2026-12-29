@@ -14,7 +14,7 @@ import {
 import type { Draft, Harness, Project, Session } from '../types';
 import { cleanVersion } from '../format';
 import { BrandMark } from './BrandMark';
-import { Composer } from './Composer';
+import { Composer, type ComposerWorktree } from './Composer';
 import { KernelGlyph, MaturityBadge } from './Kernel';
 import { MessageList } from './MessageList';
 import { Topbar } from './Topbar';
@@ -40,6 +40,9 @@ interface ChatPanelProps {
   onSend: (content: string) => Promise<void>;
   onStop: () => void;
   onProbe: () => Promise<void>;
+  /** Draft-only Worktree state (docs §6.4); `null` hides the chip entirely. */
+  worktree?: ComposerWorktree | null;
+  worktreeCreating?: boolean;
 }
 
 function NewSessionHome({
@@ -195,6 +198,8 @@ export function ChatPanel({
   onSend,
   onStop,
   onProbe,
+  worktree = null,
+  worktreeCreating = false,
 }: ChatPanelProps) {
   const isDraft = mode === 'draft';
   const harnessId = isDraft ? draft?.harnessId || '' : session?.harnessId || '';
@@ -347,6 +352,8 @@ export function ChatPanel({
         modelOverride={model}
         onModelChange={(next) => onConfigure({ model: next })}
         autoFocus={isDraft}
+        worktree={worktree}
+        worktreeCreating={worktreeCreating}
       />
     </main>
   );

@@ -39,23 +39,78 @@ export interface Message {
   completedAt?: string;
 }
 
+export interface ProjectFolder {
+  path: string;
+  primary: boolean;
+  displayName: string | null;
+}
+
+/** Lifecycle status of a task (docs §3.10); the status filter reads this. */
+export type SessionStatus = 'pending' | 'working' | 'planning' | 'completed' | 'failed';
+
+export type GroupSortMode = 'updatedAt' | 'manual';
+export type SectionKey = 'pinned' | 'recent' | 'groups';
+
+export interface SidebarSettings {
+  groupSortMode: GroupSortMode;
+  hideOtherSectionsInRecent: boolean;
+  sectionOrder: SectionKey[];
+  /**
+   * Failure ids the user has already opened (docs §3.12.7). Suppresses the failed flag for those
+   * tasks; capped at 500 server-side. Same concept as WorkBuddy's `failedSeenIds`.
+   */
+  failedSeenIds: string[];
+}
+
 export interface Project {
   id: string;
   name: string;
+  /** Mirrors the primary folder path; kept so existing workspace APIs need no change. */
   path: string;
+  folders: ProjectFolder[];
+  pinned: boolean;
+  pinOrder: number | null;
+  sortOrder: number;
+  sourceKind: 'user' | 'seed';
+  /** Latest activity across the group's tasks — this is what `updatedAt` sorting compares. */
+  lastActivityAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
+export interface WorktreeInfo {
+  /** Grouping anchor: stays at the base repo even after the task is moved. */
+  sourceCwd: string;
+  worktreePath: string;
+  taskBranch: string;
+  baseBranch: string;
+}
+
+/** Minimal shape of one entry in the mixed pinned list (groups and tasks share one sequence). */
+export interface PinnedRef {
+  id: string;
+  pinned: boolean;
+  pinOrder: number | null;
+}
+
 export interface Session {
   id: string;
-  projectId: string;
+  /** `null` means ungrouped: the task lives in the "recent" section. */
+  projectId: string | null;
   title: string;
+  status: SessionStatus;
   harnessId: string;
   model: string | null;
   handle?: string | null;
   needsContext: boolean;
   temporary?: boolean;
+  cwd?: string | null;
+  worktree?: WorktreeInfo | null;
+  pinned?: boolean;
+  pinOrder?: number | null;
+  archivedAt?: string | null;
+  /** Set when a turn settles; cleared when the task is opened (docs §3.12.7). */
+  unread?: boolean;
   createdAt: string;
   updatedAt: string;
   messages: Message[];
@@ -63,12 +118,19 @@ export interface Session {
 
 export interface SessionMeta {
   id: string;
-  projectId: string;
+  projectId: string | null;
   title: string;
+  status: SessionStatus;
   harnessId: string;
   model: string | null;
   needsContext: boolean;
   temporary?: boolean;
+  cwd?: string | null;
+  worktree?: WorktreeInfo | null;
+  pinned?: boolean;
+  pinOrder?: number | null;
+  archivedAt?: string | null;
+  unread?: boolean;
   createdAt: string;
   updatedAt: string;
   messageCount?: number;
@@ -117,17 +179,55 @@ export interface ActiveRun {
 
 export interface AppState {
   app: AppInfo;
-  settings: { defaultHarnessId: string };
+  settings: { defaultHarnessId: string; sidebar: SidebarSettings } & WorktreeSettings;
   harnesses: Harness[];
   projects: Project[];
   sessions: Session[];
   activeRuns: Record<string, ActiveRun>;
 }
 
+export interface WorktreeSettings {
+  /** `null` = use the default `~/WorkBuddy/Worktrees`. */
+  worktreeRoot: string | null;
+  worktreeLimit: number;
+}
+
+export interface WorktreeDraft {
+  enabled: boolean;
+  /** `null` = follow the repo's current branch. */
+  baseBranch: string | null;
+}
+
 export interface Draft {
-  projectId: string;
+  /** `null` = ungrouped draft (recent section). */
+  projectId: string | null;
   harnessId: string;
   model: string;
+  /** Independent checkout for this task; created at send time, never when the switch flips. */
+  worktree: WorktreeDraft;
+}
+
+export interface BranchEntry {
+  type: 'local' | 'remote';
+  name: string;
+  ref: string;
+  current: boolean;
+  /** Already checked out in some worktree (informational only). */
+  occupied?: boolean;
+}
+
+export interface BranchList {
+  branches: BranchEntry[];
+  currentBranch: string | null;
+}
+
+export interface WorktreeStatus {
+  isRepo: boolean;
+  hasUncommittedChanges: boolean;
+  stagedAdditions: number;
+  stagedDeletions: number;
+  unstagedAdditions: number;
+  unstagedDeletions: number;
 }
 
 export interface ServerEvent {

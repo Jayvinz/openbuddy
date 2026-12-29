@@ -363,6 +363,12 @@ interface TurnContext {
 
 ## 7. 数据模型
 
+> **注意**：本节描述的是 v0.1.0 的 `version: 1` 结构。分组 / 任务管理对齐后已升级为
+> **`version: 2`**（分组关联多文件夹、置顶 / 排序 / 归档 / 未读、`sidebar` 设置、任务状态、
+> `worktree` 等），完整结构与 v1→v2 迁移规则见
+> [`PROJECT_GROUP_ALIGNMENT.md` §2](PROJECT_GROUP_ALIGNMENT.md)；v1 文件首次加载时自动备份为
+> `openbuddy.json.v1-backup-<时间戳>` 后迁移，备份失败则只读运行。
+
 存储位置：`<repo>/data/openbuddy.json`（可用 `OPENBUDDY_DATA_DIR` 覆盖）。写入采用「临时文件 + rename」的原子替换；流式输出期间每 350ms 节流落盘，关键状态（创建、启动 / 结束回合、切换内核等）立即落盘。若文件损坏，会重命名为 `openbuddy.json.corrupt-<timestamp>` 并以空状态启动，不静默丢弃。
 
 ```jsonc
@@ -621,7 +627,9 @@ toasts[] / probing
 
 ## 11. 验证状态
 
-### 11.1 自动化测试（`npm test`，10 项全部通过）
+### 11.1 自动化测试（`npm test`，209 项全部通过）
+
+> 分组 / 任务管理相关的测试（存储迁移、侧栏规则、Worktree、SSE 白名单审计等）见 README「测试」一节与 [`PROJECT_GROUP_ALIGNMENT.md`](PROJECT_GROUP_ALIGNMENT.md) §10；下面只列 v0.1.0 时期的解析器与主流程用例。
 
 `tests/parsers.test.js`
 

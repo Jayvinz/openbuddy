@@ -7,12 +7,31 @@ import {
   ChevronDown,
   CircleAlert,
   FolderPlus,
+  GitBranch,
   Loader2,
   Lock,
   Mic,
   Plus,
   Square,
 } from 'lucide-react';
+import { WorktreePicker } from './WorktreePicker';
+import {
+  WORKTREE_CREATING_HINT,
+  WORKTREE_CREATING_TITLE,
+  worktreeChipLabel,
+} from '../worktree-rules';
+
+export interface ComposerWorktree {
+  /** Group primary folder: the repo a worktree would be created from. */
+  cwd: string;
+  enabled: boolean;
+  baseBranch: string | null;
+  currentBranch: string | null;
+  /** Non-null disables the switch (not a git repo / limit reached). */
+  blockReason: string | null;
+  onToggle: (enabled: boolean) => void;
+  onSelectBranch: (branch: string | null) => void;
+}
 
 interface ComposerProps {
   value: string;
@@ -31,9 +50,13 @@ interface ComposerProps {
   modelOverride?: string;
   onModelChange?: (model: string) => void;
   autoFocus?: boolean;
+  /** Only drafts get the chip: an existing task's checkout is fixed (docs §6.4). */
+  worktree?: ComposerWorktree | null;
+  /** True while the server is creating the checkout at send time. */
+  worktreeCreating?: boolean;
 }
 
-type MenuKind = 'add' | 'perm' | 'model' | null;
+type MenuKind = 'add' | 'perm' | 'model' | 'worktree' | null;
 
 interface SpeechRecognitionResultLike {
   isFinal: boolean;
@@ -82,6 +105,8 @@ export function Composer({
   modelOverride = '',
   onModelChange,
   autoFocus = false,
+  worktree = null,
+  worktreeCreating = false,
 }: ComposerProps) {
   const [submitting, setSubmitting] = useState(false);
   const [menu, setMenu] = useState<MenuKind>(null);
@@ -111,6 +136,9 @@ export function Composer({
   useEffect(() => {
     if (!menu) return;
     const onPointerDown = (event: PointerEvent) => {
+      // The worktree picker closes itself (it owns a text input the user is typing into), so it is
+      // excluded here rather than being unmounted on the first click inside the branch list.
+      if (menu === 'worktree') return;
       if (!boxRef.current?.contains(event.target as Node)) setMenu(null);
     };
     const onKey = (event: KeyboardEvent) => {
@@ -135,7 +163,7 @@ export function Composer({
     [],
   );
 
-  const canSend = !disabled && !submitting && !running && value.trim().length > 0;
+  const canSend = !disabled && !submitting && !running && !worktreeCreating && value.trim().length > 0;
 
   const submit = async () => {
     if (!canSend) return;
@@ -254,6 +282,15 @@ export function Composer({
             <span>{disabledReason}</span>
           </div>
         ) : null}
+        {worktreeCreating ? (
+          <div className="wt-creating" role="status" aria-live="polite">
+            <Loader2 size={14} className="spin" />
+            <span className="wt-creating-main">
+              <span className="wt-creating-title">{WORKTREE_CREATING_TITLE}</span>
+              <span className="wt-creating-hint">{WORKTREE_CREATING_HINT}</span>
+            </span>
+          </div>
+        ) : null}
         <div
           ref={boxRef}
           className={`composer-box ${disabled && !running ? 'is-disabled' : ''} ${running ? 'is-running' : ''}`}
@@ -344,6 +381,47 @@ export function Composer({
                   </div>
                 ) : null}
               </div>
+
+              {/* Worktree chip: drafts only. Flipping it never creates anything — the checkout is
+                  made when the first message is sent (docs §6.7). */}
+              {worktree ? (
+                <div className="popover-anchor">
+                  <button
+                    type="button"
+                    className={`ct-worktree ${worktree.enabled ? 'is-on' : ''} ${menu === 'worktree' ? 'is-open' : ''}`}
+                    onClick={() => toggleMenu('worktree')}
+                    title={
+                      worktree.enabled
+                        ? `本次使用 Worktree（基线：${worktreeChipLabel(worktree.baseBranch, true)}）`
+                        : '为本次任务创建独立工作区'
+                    }
+                    aria-haspopup="dialog"
+                    aria-expanded={menu === 'worktree'}
+                  >
+                    <GitBranch size={14} />
+                    <span className="ct-worktree-label">{worktreeChipLabel(worktree.baseBranch, worktree.enabled)}</span>
+                    <ChevronDown size={12} className={`ct-chevron ${menu === 'worktree' ? 'up' : ''}`} />
+                  </button>
+                  {menu === 'worktree' ? (
+                    <WorktreePicker
+                      cwd={worktree.cwd}
+                      enabled={worktree.enabled}
+                      baseBranch={worktree.baseBranch}
+                      currentBranch={worktree.currentBranch}
+                      blockReason={worktree.blockReason}
+                      onToggle={worktree.onToggle}
+                      onSelectBranch={(branch) => {
+                        // Choosing a base branch *is* the intent to use a worktree, so the switch
+                        // turns on with it and the popover closes — otherwise every task would
+                        // need two extra clicks (pick branch, toggle, close).
+                        worktree.onSelectBranch(branch);
+                        setMenu(null);
+                      }}
+                      onClose={() => setMenu(null)}
+                    />
+                  ) : null}
+                </div>
+              ) : null}
             </div>
 
             <div className="ct-right">

@@ -154,6 +154,15 @@ test('API + mock kernel: projects, sessions, SSE streaming, kernel switch, stop,
     assert.ok(a1.thinking.length > 0);
 
     await waitFor(() => events.some((e) => e.type === 'run:end' && e.sessionId === session.id), { label: 'SSE run:end' });
+
+    /**
+     * A settled turn marks the task unread (docs §3.12.7). This is the *only* producer of the
+     * flag, so it is asserted right where the run ends rather than in a separate fixture.
+     */
+    const settledSession = server.store.getSession(session.id);
+    assert.equal(settledSession.unread, true, 'a finished turn is unread');
+    assert.notEqual(settledSession.status, 'working');
+
     const types = events.filter((e) => e.sessionId === session.id || e.type === 'run:end').map((e) => e.type);
     assert.ok(types.includes('run:start'));
     assert.ok(types.includes('assistant:delta'));
@@ -252,14 +261,19 @@ test('API + mock kernel: projects, sessions, SSE streaming, kernel switch, stop,
       assert.equal(restoredSession.messages[1].content, a1.content);
       assert.equal(restoredSession.title, '请介绍一下这个项目的基本情况');
 
-      // ---- deleting a project removes its sessions but keeps files on disk ----
+      // ---- removing a group KEEPS its tasks (WorkBuddy semantics) and never touches files ----
       const deleted = await api(second_server.url, 'DELETE', `/api/projects/${project.id}`);
       assert.equal(deleted.status, 200);
       assert.ok(deleted.data.sessionIds.includes(session.id));
+      assert.equal(deleted.data.sessionsDeleted, false);
+      assert.ok(deleted.data.detachedSessionIds.includes(session.id));
       const afterDelete = await api(second_server.url, 'GET', '/api/state');
       assert.equal(afterDelete.data.projects.length, 0);
-      assert.equal(afterDelete.data.sessions.length, 0);
-      assert.equal(fs.existsSync(path.join(project.path, 'hello.txt')), true, 'deleting a project must not delete local files');
+      assert.equal(afterDelete.data.sessions.length, 1, 'the task survives the group removal');
+      const survivor = afterDelete.data.sessions[0];
+      assert.equal(survivor.id, session.id);
+      assert.equal(survivor.projectId, null, 'and becomes ungrouped, i.e. shows up in "recent"');
+      assert.equal(fs.existsSync(path.join(project.path, 'hello.txt')), true, 'removing a group must not delete local files');
     } finally {
       await second_server.close();
     }
@@ -431,5 +445,76 @@ test('workspace panel APIs: tree, file preview, raw images, git changes, artifac
     }
   } finally {
     await server.close().catch(() => {});
+  }
+});
+
+test('unread flag and failed-seen set (docs §3.12.7)', async () => {
+  const server = await boot();
+  const base = server.url;
+  try {
+    const project = await api(base, 'POST', '/api/projects', { name: '未读组', path: workspaceRoot });
+    const projectId = project.data.project.id;
+
+    const created = await api(base, 'POST', '/api/sessions', { projectId, harnessId: 'mock' });
+    const sessionId = created.data.session.id;
+    // A brand-new task is not "new to the user".
+    assert.equal(created.data.session.unread, false);
+    assert.equal(created.data.session.status, 'pending');
+
+    // Mark read is a no-op on something already read, but must still be accepted.
+    const readAgain = await api(base, 'PATCH', `/api/sessions/${sessionId}`, { unread: false });
+    assert.equal(readAgain.status, 200);
+    assert.equal(readAgain.data.session.unread, false);
+
+    const markRead = await api(base, 'PATCH', `/api/sessions/${sessionId}`, { unread: true });
+    assert.equal(markRead.status, 200);
+    assert.equal(markRead.data.session.unread, true);
+
+    // Marking read must not count as activity: it cannot reorder the sidebar.
+    const before = await api(base, 'GET', '/api/state');
+    const beforeSession = before.data.sessions.find((s) => s.id === sessionId);
+    await api(base, 'PATCH', `/api/sessions/${sessionId}`, { unread: false });
+    const after = await api(base, 'GET', '/api/state');
+    const afterSession = after.data.sessions.find((s) => s.id === sessionId);
+    assert.equal(afterSession.updatedAt, beforeSession.updatedAt, 'unread toggle must not bump updatedAt');
+    assert.equal(afterSession.unread, false);
+
+    // Unread is accepted while a task is not running; the 409 guard only covers harness switches.
+    assert.equal((await api(base, 'PATCH', `/api/sessions/${sessionId}`, { unread: true })).status, 200);
+
+    // ---- failed-seen set ----
+    const empty = await api(base, 'GET', '/api/state');
+    assert.deepEqual(empty.data.settings.sidebar.failedSeenIds, []);
+
+    const put = await api(base, 'PUT', '/api/sidebar/failed-seen', { ids: [sessionId, sessionId, '  ', 42] });
+    assert.equal(put.status, 200);
+    // Duplicates, blanks and non-strings are dropped.
+    assert.deepEqual(put.data.ids, [sessionId]);
+
+    // Replacing is idempotent and wholesale.
+    const again = await api(base, 'PUT', '/api/sidebar/failed-seen', { ids: [sessionId] });
+    assert.deepEqual(again.data.ids, [sessionId]);
+
+    const replaced = await api(base, 'PUT', '/api/sidebar/failed-seen', { ids: ['other'] });
+    assert.deepEqual(replaced.data.ids, ['other']);
+
+    // It survives a reload, because it lives in the state file rather than in memory.
+    const reloaded = await api(base, 'GET', '/api/state');
+    assert.deepEqual(reloaded.data.settings.sidebar.failedSeenIds, ['other']);
+
+    // A bad body is a 400, not a silent wipe of the set.
+    const bad = await api(base, 'PUT', '/api/sidebar/failed-seen', { ids: 'nope' });
+    assert.equal(bad.status, 400);
+    const stillThere = await api(base, 'GET', '/api/state');
+    assert.deepEqual(stillThere.data.settings.sidebar.failedSeenIds, ['other']);
+
+    // The cap keeps the newest 500.
+    const many = Array.from({ length: 520 }, (_, i) => `ses_${String(i).padStart(4, '0')}`);
+    const capped = await api(base, 'PUT', '/api/sidebar/failed-seen', { ids: many });
+    assert.equal(capped.data.ids.length, 500);
+    assert.equal(capped.data.ids[499], many[519], 'newest ids survive the trim');
+    assert.equal(capped.data.ids[0], many[20], 'oldest ids are dropped');
+  } finally {
+    await server.close();
   }
 });

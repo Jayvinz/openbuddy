@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { HttpError, capText, deriveTitle, newId, normalizeUsage, nowIso, truncate } from './util.js';
 import { getAdapter, getCachedStatus } from './harnesses/index.js';
 
@@ -89,8 +90,11 @@ export class RunManager {
 
     const session = this.store.getSession(sessionId);
     if (!session) throw new HttpError(404, '会话不存在');
+    // A session does not need to belong to a group: "remove group, keep tasks" leaves sessions
+    // with `projectId: null` in the recent section, and they must still be runnable.
     const project = this.store.getProject(session.projectId);
-    if (!project) throw new HttpError(404, '会话所属项目不存在，无法确定工作目录');
+    const cwd = this.store.resolveSessionCwd(session);
+    if (!cwd) throw new HttpError(409, '该任务没有可用的工作目录，请先把它移动到某个分组');
     const harness = getAdapter(session.harnessId);
     if (!harness) throw new HttpError(400, `未知内核：${session.harnessId}`);
     const status = getCachedStatus(session.harnessId);
@@ -126,7 +130,7 @@ export class RunManager {
     };
     session.messages.push(userMessage, assistantMessage);
     session.updatedAt = nowIso();
-    project.updatedAt = session.updatedAt;
+    this.store.touchProjectActivity(session.projectId, session.updatedAt);
 
     const runId = newId('run');
     const controller = new AbortController();
@@ -141,6 +145,8 @@ export class RunManager {
       persistTimer: null,
     };
     this.active.set(sessionId, active);
+    // Status drives the sidebar filter (docs §3.10), so it flips as soon as the turn starts.
+    this.store.setSessionStatus(sessionId, 'working');
     this.store.persist();
 
     this.bus.emit('run:start', {
@@ -151,7 +157,7 @@ export class RunManager {
       session: this.store.sessionMeta(session),
     });
 
-    this.#execute(active, harness, project, text).catch((error) => {
+    this.#execute(active, harness, project, cwd, text).catch((error) => {
       // #execute is designed not to throw; this is a last-resort guard so a bug never crashes the server.
       console.error('[runs] 未捕获的运行错误：', error);
       this.active.delete(sessionId);
@@ -164,7 +170,7 @@ export class RunManager {
     this.store.schedulePersist(350);
   }
 
-  async #execute(active, harness, project, rawPrompt) {
+  async #execute(active, harness, project, cwd, rawPrompt) {
     const { session, assistantMessage, controller } = active;
     const sessionId = session.id;
     const messageId = assistantMessage.id;
@@ -253,9 +259,9 @@ export class RunManager {
       sessionId,
       prompt,
       rawPrompt,
-      cwd: project.path,
-      project: { id: project.id, name: project.name, path: project.path },
-      projectName: project.name,
+      cwd,
+      project: project ? { id: project.id, name: project.name, path: project.path } : null,
+      projectName: project ? project.name : path.basename(cwd) || '未归组',
       model: session.model || '',
       handle: session.handle || null,
       // True only when a previous run of the current kernel actually established its native
@@ -315,9 +321,29 @@ export class RunManager {
         this.bus.emit('tool:end', { sessionId, messageId, toolId: tool.id, tool: structuredClone(tool) });
       }
 
+      // A stopped run is not a failure the user needs to triage, but it is also not complete;
+      // WorkBuddy's filter has no "stopped" bucket, so it settles on `failed` like any other
+      // interrupted run rather than silently counting as finished.
+      const settled =
+        assistantMessage.status === 'error'
+          ? 'failed'
+          : assistantMessage.status === 'stopped'
+            ? 'failed'
+            : 'completed';
+      this.store.setSessionStatus(sessionId, settled);
+
+      /**
+       * A finished turn makes the task unread (docs §3.12.7). This is the only place `unread`
+       * becomes true, which matches WorkBuddy: the server flips the flag when a turn completes and
+       * the client never sets it on its own.
+       *
+       * A stopped run also counts. It is not an error to triage, but the user still has to look at
+       * the transcript to see what happened, so the attention flag is warranted.
+       */
+      this.store.setSessionUnread(sessionId, true);
+
       session.updatedAt = nowIso();
-      const projectRef = this.store.getProject(session.projectId);
-      if (projectRef) projectRef.updatedAt = session.updatedAt;
+      this.store.touchProjectActivity(session.projectId, session.updatedAt);
 
       this.active.delete(sessionId);
       try {

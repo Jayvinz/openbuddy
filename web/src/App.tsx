@@ -1,12 +1,34 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { AlertCircle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
 import { api } from './api';
 import { applyEvent } from './events';
 import { errorMessage } from './format';
-import type { AppState, Draft, PanelTab, PanelTabKind, Project, ServerEvent, Session } from './types';
+import { resolveDrop, type DragPayload, type DropContext, type DropTarget } from './sidebar-drag';
+import { sortGroups } from './sidebar-sections';
+import { projectRemovalCopy } from './group-rules';
+import type { AppState, Draft, GroupSortMode, PanelTab, PanelTabKind, Project, SectionKey, ServerEvent, Session, WorktreeStatus } from './types';
+import {
+  WORKTREE_CLEANUP_FAILED_TOAST,
+  WORKTREE_FALLBACK_TOAST,
+  deleteDialogCopy,
+  worktreeBlockReason,
+  worktreeDirtyDetail,
+  worktreeDirtyWarning,
+} from './worktree-rules';
+import { EMPTY_FILTER, type TaskFilterState } from './sidebar-filter';
+import { runBatchOperation, summarizeBatch, type BatchAction } from './sidebar-batch';
+import { isSameSectionOrder } from './sidebar-sections-order';
+import { MAX_FAILED_SEEN_IDS } from './sidebar-flags';
+import { isMaxSessionsError } from './max-sessions';
+import { batchConfirmCopy } from './components/BatchBar';
+import { ArchivedTasksModal } from './components/ArchivedTasksModal';
 import { BrandMark } from './components/BrandMark';
 import { ChatPanel } from './components/ChatPanel';
-import { ConfirmDialog, KernelManagerModal, NewProjectModal, RenameProjectModal } from './components/Modals';
+import { ConfirmDialog, KernelManagerModal, RenameProjectModal } from './components/Modals';
+import { GroupEditorModal } from './components/GroupEditorModal';
+import { MoveToGroupModal } from './components/MoveToGroupModal';
+import { TaskSearchModal } from './components/TaskSearchModal';
+import { MaxSessionsDialog } from './components/MaxSessionsDialog';
 import { RightPanel } from './components/RightPanel';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
@@ -22,6 +44,10 @@ interface ConfirmState {
   description: string;
   confirmLabel: string;
   action: () => Promise<void>;
+  /** Optional extra content above the actions (Worktree cleanup checkbox + dirty warning). */
+  extra?: ReactNode;
+  /** Blocks the confirm button (e.g. a worktree status probe is still running). */
+  disabled?: boolean;
 }
 
 const FALLBACK_ORDER = ['omp', 'opencode', 'claude', 'codex', 'mock'];
@@ -31,6 +57,16 @@ const PANEL_WIDTH_MAX = 760;
 const PANEL_WIDTH_STORAGE = 'openbuddy.panel.width';
 const PANEL_OPEN_STORAGE = 'openbuddy.panel.open';
 type QuickPanelKey = 'browser' | 'folder' | 'changes' | 'scratch';
+
+/** Every new draft starts with the Worktree switch off: the default must not touch git. */
+function makeDraft(state: AppState, projectId: string | null): Draft {
+  return {
+    projectId,
+    harnessId: pickDefaultHarness(state),
+    model: '',
+    worktree: { enabled: false, baseBranch: null },
+  };
+}
 
 function pickDefaultHarness(state: AppState): string {
   const available = new Set(state.harnesses.filter((h) => h.available).map((h) => h.id));
@@ -78,13 +114,39 @@ export default function App() {
   const [bootNonce, setBootNonce] = useState(0);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [revealTick, setRevealTick] = useState(0);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [kernelManagerOpen, setKernelManagerOpen] = useState(false);
   const [renameProject, setRenameProject] = useState<Project | null>(null);
+  /** The full group editor: `{ project: null }` means "create". */
+  const [groupEditor, setGroupEditor] = useState<{ project: Project | null } | null>(null);
+  /** Task whose "move to group" picker is open. */
+  const [moveSession, setMoveSession] = useState<Session | null>(null);
+  /** Set when the editor was opened from "save to new group": move the task on create. */
+  const [pendingMoveSessionId, setPendingMoveSessionId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
+  /** Guide bubble shown when a group is dragged while sorted by activity (docs §3.6). */
+  const [sortGuideOpen, setSortGuideOpen] = useState(false);
+  /** Task search dialog (`Ctrl+K`, or the sidebar search button). */
+  const [searchOpen, setSearchOpen] = useState(false);
+  /** Status/date filter (docs §3.10); lives here so it survives sidebar re-renders. */
+  const [taskFilter, setTaskFilter] = useState<TaskFilterState>(EMPTY_FILTER);
+  /** "已归档的任务" browser (docs §3.11); batch archive is only reversible through this. */
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  // Live-task ceiling dialog (docs §3.15). Opened by the server's refusal, closed by 「知道了」.
+  const [maxSessionsOpen, setMaxSessionsOpen] = useState(false);
+  /** Draft-time Worktree probe result for the group's primary folder (docs §6.4). */
+  const [worktreeProbe, setWorktreeProbe] = useState<{
+    cwd: string;
+    isGit: boolean;
+    currentBranch: string | null;
+    count: number;
+    limit: number;
+  } | null>(null);
+  /** True while the server creates a checkout before the task exists. */
+  const [worktreeCreating, setWorktreeCreating] = useState(false);
   const [probing, setProbing] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -123,6 +185,32 @@ export default function App() {
   const activeProject = state && activeSession ? state.projects.find((p) => p.id === activeSession.projectId) || null : null;
   const draftProject = state && draft ? state.projects.find((p) => p.id === draft.projectId) || null : null;
   const showDraft = Boolean(draft && draftProject && !activeSession);
+
+  /**
+   * A task can be ungrouped (e.g. after its group was removed). ChatPanel only needs `project` for
+   * the new-task page, so an ungrouped task gets a read-only stand-in built from its own cwd —
+   * otherwise opening such a task would fall back to the welcome screen and look broken.
+   */
+  const ungroupedProject = useMemo<Project | null>(() => {
+    if (!activeSession || activeSession.projectId || !activeSession.cwd) return null;
+    const path = activeSession.cwd;
+    const name = path.split(/[\\/]/).filter(Boolean).pop() || '未归组';
+    return {
+      id: `ungrouped:${activeSession.id}`,
+      name,
+      path,
+      folders: [{ path, primary: true, displayName: null }],
+      pinned: false,
+      pinOrder: null,
+      sortOrder: 0,
+      sourceKind: 'user',
+      lastActivityAt: activeSession.updatedAt,
+      createdAt: activeSession.createdAt,
+      updatedAt: activeSession.updatedAt,
+    };
+  }, [activeSession]);
+
+  const chatProject = activeProject || ungroupedProject;
   const panelProject = activeProject || (showDraft ? draftProject : null);
   const panelProjectId = panelProject?.id || null;
   const panelVisible = panelOpen && Boolean(panelProject);
@@ -146,6 +234,26 @@ export default function App() {
   useEffect(() => {
     if (!panelOpen) setPanelMax(false);
   }, [panelOpen]);
+
+  /**
+   * `Ctrl+K` opens task search (WorkBuddy uses the same binding for its global search).
+   *
+   * Skipped while the user is typing in a field: `Ctrl+K` inside a textarea is not a shortcut
+   * request, and hijacking it there would interrupt editing mid-sentence.
+   */
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'k' && event.key !== 'K') return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
+      event.preventDefault();
+      setSearchOpen(true);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // Keep at least one tab whenever the panel is visible, and keep the active tab valid.
   useEffect(() => {
@@ -283,11 +391,67 @@ export default function App() {
     }
   }, [state, draft]);
 
+  /**
+   * Probe the group's primary folder when a draft opens: is it a git repo, what is its current
+   * branch, and how many worktrees already exist. This only *reads*; nothing is created until the
+   * first message is sent (docs §6.7).
+   */
+  const draftRepoCwd = useMemo(() => {
+    if (!state || !draft?.projectId) return null;
+    const project = state.projects.find((p) => p.id === draft.projectId);
+    if (!project) return null;
+    return (project.folders.find((f) => f.primary) || project.folders[0])?.path || project.path || null;
+  }, [state, draft?.projectId]);
+
+  const worktreeLimit = state?.settings.worktreeLimit ?? 50;
+
+  useEffect(() => {
+    if (!draftRepoCwd) {
+      setWorktreeProbe(null);
+      return;
+    }
+    let cancelled = false;
+    Promise.allSettled([api.isGitRepo(draftRepoCwd), api.getWorktreeCount(draftRepoCwd), api.listBranches(draftRepoCwd)])
+      .then(([gitRes, countRes, branchRes]) => {
+        if (cancelled) return;
+        const isGit = gitRes.status === 'fulfilled' ? gitRes.value.isGit : false;
+        setWorktreeProbe({
+          cwd: draftRepoCwd,
+          isGit,
+          // The picker reloads the list itself; here we only need the initial label.
+          currentBranch: branchRes.status === 'fulfilled' ? branchRes.value.currentBranch : null,
+          count: countRes.status === 'fulfilled' ? countRes.value.count : 0,
+          limit: countRes.status === 'fulfilled' ? countRes.value.limit : worktreeLimit,
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draftRepoCwd, worktreeLimit]);
+
   // ---------- navigation ----------
   const handleSelectSession = (id: string) => {
     setDraft(null);
     setActiveSessionId(id);
     setSidebarOpen(false);
+  };
+
+  /**
+   * Opening a search hit also expands its group: otherwise the task becomes the active
+   * conversation while its row stays hidden inside a collapsed group, which looks like nothing
+   * happened. `Sidebar` owns the collapse state, so the request goes through a DOM attribute
+   * rather than lifting that state up for a single caller.
+   */
+  const handleOpenSearchHit = (session: Session) => {
+    setSearchOpen(false);
+    handleSelectSession(session.id);
+    // Tell the sidebar to reveal the row even if its group was collapsed — and even if this task
+    // was already the active one (no id change, so an id-based effect would never fire again).
+    setRevealTick((n) => n + 1);
+    if (session.projectId) {
+      const row = document.querySelector<HTMLElement>(`[data-group-id="${session.projectId}"]`);
+      row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
   };
 
   const handleSelectDraft = () => {
@@ -297,21 +461,72 @@ export default function App() {
 
   const handleNewSession = (projectId: string) => {
     if (!state) return;
-    setDraft({ projectId, harnessId: pickDefaultHarness(state), model: '' });
+    setDraft(makeDraft(state, projectId));
     setActiveSessionId(null);
     setSidebarOpen(false);
   };
 
   // ---------- projects ----------
-  const handleCreateProject = async (payload: { name?: string; path: string }) => {
-    const res = await api.createProject(payload);
-    setState((prev) => (prev ? applyEvent(prev, { type: 'project:created', project: res.project }) : prev));
-    setNewProjectOpen(false);
-    setSidebarOpen(false);
-    pushToast(res.createdDirectory ? `已创建目录并添加项目「${res.project.name}」` : `已添加项目「${res.project.name}」`, 'success');
-    if (state) {
-      setDraft({ projectId: res.project.id, harnessId: pickDefaultHarness(state), model: '' });
-      setActiveSessionId(null);
+  /** Full editor, "create" path. Also used by "保存到新分组" so the task can move in at once. */
+  const handleCreateGroup = async (payload: { name: string; folders: { path: string; primary: boolean }[] }) => {
+    try {
+      const res = await api.createProject(payload);
+      setState((prev) => (prev ? applyEvent(prev, { type: 'project:created', project: res.project }) : prev));
+      setGroupEditor(null);
+
+      const moveId = pendingMoveSessionId;
+      setPendingMoveSessionId(null);
+      if (moveId) {
+        await moveTaskTo(moveId, res.project.id);
+        pushToast(`已保存到分组「${res.project.name}」`, 'success');
+      } else {
+        pushToast(
+          res.createdDirectory ? `已创建目录并添加分组「${res.project.name}」` : '分组已保存',
+          'success',
+        );
+        // Creating a group used to drop the user straight into a new task (the legacy modal did
+        // that). Keep it: otherwise the first thing after creating a group is an empty screen.
+        if (state) {
+          setDraft(makeDraft(state, res.project.id));
+          setActiveSessionId(null);
+        }
+        setSidebarOpen(false);
+      }
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+      throw error;
+    }
+  };
+
+  const handleSaveGroup = async (
+    projectId: string,
+    payload: { name: string; folders: { path: string; primary: boolean }[] },
+  ) => {
+    try {
+      const res = await api.updateProject(projectId, payload);
+      setState((prev) => (prev ? applyEvent(prev, { type: 'project:updated', project: res.project }) : prev));
+      setGroupEditor(null);
+      pushToast('分组已保存', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+      throw error;
+    }
+  };
+
+  /** Shared move path for the picker and "save to new group". Never touches the task's cwd. */
+  const moveTaskTo = async (sessionId: string, projectId: string | null) => {
+    const res = await api.updateSession(sessionId, { projectId });
+    setState((prev) => (prev ? applyEvent(prev, { type: 'session:updated', session: res.session }) : prev));
+    setMoveSession(null);
+    const target = projectId ? state?.projects.find((p) => p.id === projectId) : null;
+    pushToast(target ? `已移至分组「${target.name}」` : '已移出分组，任务在「最近」中', 'success');
+  };
+
+  const handleMoveSession = async (sessionId: string, projectId: string | null) => {
+    try {
+      await moveTaskTo(sessionId, projectId);
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
     }
   };
 
@@ -319,23 +534,68 @@ export default function App() {
     const res = await api.updateProject(projectId, { name });
     setState((prev) => (prev ? applyEvent(prev, { type: 'project:updated', project: res.project }) : prev));
     setRenameProject(null);
-    pushToast('项目已重命名', 'success');
+    pushToast('分组已重命名', 'success');
   };
 
+  /**
+   * Removing a group keeps its tasks by default (WorkBuddy semantics): they become ungrouped and
+   * stay reachable in the "recent" section. Deleting the conversations is a separate, explicit
+   * decision, which is why the confirm text promises the tasks survive.
+   */
   const requestDeleteProject = (project: Project) => {
-    const count = state?.sessions.filter((s) => s.projectId === project.id).length || 0;
+    const tasks = state?.sessions.filter((s) => s.projectId === project.id) || [];
+    const count = tasks.length;
+    // The checkbox owns no component state: re-render goes through `setConfirm`, exactly like the
+    // worktree cleanup toggle, so the copy and the request body can never disagree.
+    const removalState = { deleteConversations: false };
+
+    const renderExtra = (checked: boolean) => (
+      <div className="wt-delete-extra">
+        <label className="wt-delete-check">
+          <input
+            type="checkbox"
+            checked={checked}
+            onChange={(event) => {
+              removalState.deleteConversations = event.target.checked;
+              setConfirm((prev) =>
+                prev ? { ...prev, description: projectRemovalCopy(project, count, event.target.checked), extra: renderExtra(event.target.checked) } : prev,
+              );
+            }}
+          />
+          {/* Verbatim `delete.space.dialog.deleteConversations`. */}
+          <span>同时删除该分组下的所有对话</span>
+        </label>
+      </div>
+    );
+
     setConfirm({
-      title: '移除项目',
-      description: `将从 OpenBuddy 移除项目「${project.name}」及其 ${count} 个会话记录。本地目录和文件不会被删除。`,
-      confirmLabel: '移除项目',
+      title: '移除分组',
+      description: projectRemovalCopy(project, count, false),
+      confirmLabel: '确认移除',
+      extra: count > 0 ? renderExtra(false) : undefined,
       action: async () => {
+        const deleteSessions = removalState.deleteConversations;
         try {
-          await api.deleteProject(project.id);
-          if (activeSessionId && state?.sessions.some((s) => s.id === activeSessionId && s.projectId === project.id)) {
-            setActiveSessionId(null);
-          }
+          const res = await api.deleteProject(project.id, { deleteSessions });
+          setState((prev) =>
+            prev
+              ? applyEvent(prev, {
+                  type: 'project:deleted',
+                  projectId: project.id,
+                  sessionIds: res.sessionIds,
+                  detachedSessionIds: res.detachedSessionIds,
+                })
+              : prev,
+          );
           if (draft?.projectId === project.id) setDraft(null);
-          pushToast(`已移除项目「${project.name}」`, 'success');
+          pushToast(
+            deleteSessions
+              ? `已移除分组「${project.name}」，${res.sessionIds.length} 个任务已删除`
+              : res.detachedSessionIds.length > 0
+                ? `已移除分组，${res.detachedSessionIds.length} 个任务已移到「最近」`
+                : `已移除分组「${project.name}」`,
+            'success',
+          );
         } catch (error) {
           pushToast(errorMessage(error), 'error');
         } finally {
@@ -348,23 +608,297 @@ export default function App() {
   const handleCopyPath = async (project: Project) => {
     try {
       await navigator.clipboard.writeText(project.path);
-      pushToast('已复制项目路径', 'success');
+      pushToast('已复制分组路径', 'success');
     } catch {
-      pushToast('复制失败，请手动复制项目路径', 'error');
+      pushToast('复制失败，请手动复制分组路径', 'error');
     }
   };
 
-  // ---------- sessions ----------
-  const requestDeleteSession = (session: Session) => {
+  // ---------- pinning & sidebar sorting ----------
+  const handleTogglePinProject = async (project: Project) => {
+    try {
+      const res = await api.pinProject(project.id, !project.pinned);
+      setState((prev) => (prev ? applyEvent(prev, { type: 'project:updated', project: res.project }) : prev));
+      pushToast(project.pinned ? '已取消置顶' : '已置顶', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  const handleTogglePinSession = async (session: Session) => {
+    try {
+      const res = await api.pinSession(session.id, !session.pinned);
+      setState((prev) => (prev ? applyEvent(prev, { type: 'session:updated', session: res.session }) : prev));
+      pushToast(session.pinned ? '已取消置顶' : '已置顶', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  const handleSetGroupSortMode = async (mode: GroupSortMode) => {
+    try {
+      // Flipping into manual mode must keep the order the user is looking at (docs §3.6).
+      // Only the client knows the rendered order — `updatedAt` mode sorts by `lastActivityAt`,
+      // which the raw `sortOrder` values from the v2 migration do not reflect.
+      const groupOrder =
+        mode === 'manual' && state ? sortGroups(state.projects, 'updatedAt').map((project) => project.id) : undefined;
+      const res = await api.updateSettings({ sidebar: { groupSortMode: mode }, groupOrder });
+      setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
+      pushToast(mode === 'manual' ? '已切换为手动排序' : '已切换为更新时间排序', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+  const handleSetHideOtherInRecent = async (hidden: boolean) => {
+    try {
+      const res = await api.updateSettings({ sidebar: { hideOtherSectionsInRecent: hidden } });
+      setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  /**
+   * Persist a section-header drag (docs §3.14).
+   *
+   * The new order is applied optimistically *before* the request: a header that snaps back for
+   * 200ms and then jumps reads as a failed drag. On error the previous order is restored, so the
+   * UI never claims a state the server rejected.
+   */
+  const handleSetSectionOrder = async (order: SectionKey[]) => {
+    const previous = state?.settings.sidebar.sectionOrder ?? null;
+    if (previous && isSameSectionOrder(order, previous)) return;
+    setState((prev) =>
+      prev
+        ? applyEvent(prev, {
+            type: 'settings:updated',
+            settings: { ...prev.settings, sidebar: { ...prev.settings.sidebar, sectionOrder: order } },
+          })
+        : prev,
+    );
+    try {
+      const res = await api.updateSettings({ sidebar: { sectionOrder: order } });
+      setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
+    } catch (error) {
+      if (previous) {
+        setState((prev) =>
+          prev
+            ? applyEvent(prev, {
+                type: 'settings:updated',
+                settings: { ...prev.settings, sidebar: { ...prev.settings.sidebar, sectionOrder: previous } },
+              })
+            : prev,
+        );
+      }
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  /**
+   * Mark a task read (docs §3.12.7).
+   *
+   * Optimistic and fire-and-forget: a failing PATCH must not block opening the task, and the local
+   * flag is only a visual nicety that the next `/api/state` would correct anyway. The server is
+   * the source of truth so every window agrees.
+   */
+  const handleMarkSessionRead = (session: Session) => {
+    if (!session.unread) return;
+    setState((prev) =>
+      prev
+        ? applyEvent(prev, { type: 'session:updated', session: { ...session, unread: false }, harnessChanged: false, contextMigrated: false })
+        : prev,
+    );
+    void api.updateSession(session.id, { unread: false }).catch(() => {});
+  };
+
+  /**
+   * Acknowledge a failure (docs §3.12.7).
+   *
+   * Adds the id to `failedSeenIds`, which suppresses the failed flag for that task. Matching
+   * WorkBuddy, this is a *whole-set* write rather than a per-id flag on the session: "seen" is a
+   * per-user reading state, not a property of the task.
+   *
+   * Not awaited by the click path — the flag disappearing is the feedback.
+   */
+  const handleSeeFailure = (session: Session) => {
+    const seen = state?.settings.sidebar.failedSeenIds ?? [];
+    if (seen.includes(session.id)) return;
+    const next = [...seen, session.id].slice(-MAX_FAILED_SEEN_IDS);
+    setState((prev) =>
+      prev
+        ? applyEvent(prev, {
+            type: 'settings:updated',
+            settings: { ...prev.settings, sidebar: { ...prev.settings.sidebar, failedSeenIds: next } },
+          })
+        : prev,
+    );
+    void api.setFailedSeen(next).catch(() => {});
+  };
+
+  // ---------- drag & drop (docs §3.3–3.6) ----------
+  /**
+   * Single entry point for every drag gesture. The *decision* lives in
+   * `sidebar-drag.ts#resolveDrop`; this only performs the resulting call, so the rules stay
+   * testable without a DOM.
+   */
+  const handleSidebarDrop = async (payload: DragPayload, target: DropTarget, ctx: DropContext) => {
+    const action = resolveDrop(payload, target, ctx);
+    try {
+      switch (action.type) {
+        case 'move-task': {
+          const res = await api.updateSession(action.sessionId, { projectId: action.projectId });
+          setState((prev) => (prev ? applyEvent(prev, { type: 'session:updated', session: res.session }) : prev));
+          const to = action.projectId ? state?.projects.find((p) => p.id === action.projectId) : null;
+          pushToast(to ? `已移至分组「${to.name}」` : '已移出分组，任务在「最近」中', 'success');
+          return;
+        }
+        case 'pin': {
+          if (action.kind === 'group') {
+            const res = await api.pinProject(action.id, true, action.beforeKey);
+            setState((prev) =>
+              prev
+                ? applyEvent(
+                    applyEvent(prev, { type: 'project:updated', project: res.project }),
+                    { type: 'pinned:changed', projects: res.projects, sessions: res.sessions },
+                  )
+                : prev,
+            );
+          } else {
+            const res = await api.pinSession(action.id, true, action.beforeKey);
+            setState((prev) =>
+              prev
+                ? applyEvent(
+                    applyEvent(prev, { type: 'session:updated', session: res.session }),
+                    { type: 'pinned:changed', projects: res.projects, sessions: res.sessions },
+                  )
+                : prev,
+            );
+          }
+          pushToast('已置顶', 'success');
+          return;
+        }
+        case 'reorder-groups': {
+          const res = await api.reorderProjects(action.order);
+          setState((prev) =>
+            prev
+              ? applyEvent(prev, { type: 'projects:reordered', projects: res.projects, settings: res.settings })
+              : prev,
+          );
+          return;
+        }
+        case 'reorder-pinned': {
+          const res = await api.reorderPinned(action.order);
+          setState((prev) =>
+            prev ? applyEvent(prev, { type: 'pinned:changed', projects: res.projects, sessions: res.sessions }) : prev,
+          );
+          return;
+        }
+        case 'blocked': {
+          // Silent refusal reads as a broken drag, so explain how to unlock it.
+          setSortGuideOpen(true);
+          return;
+        }
+        default:
+          return;
+      }
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  const applySortGuide = async () => {
+    setSortGuideOpen(false);
+    try {
+      // Same freeze as the menu path: the guide appears *because* a drag was refused, so the user
+      // is looking at the `updatedAt` order and expects it to stay put.
+      const groupOrder = state ? sortGroups(state.projects, 'updatedAt').map((project) => project.id) : [];
+      const res = await api.updateSettings({ sidebar: { groupSortMode: 'manual' }, groupOrder });
+      setState((prev) => (prev ? applyEvent(prev, { type: 'settings:updated', settings: res.settings }) : prev));
+      pushToast('已切换为手动排序，现在可以拖动分组调整顺序', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  // ---------- batch operations (docs §3.11) ----------
+  /**
+   * One confirmation, then a per-task fan-out with progress and cancellation.
+   *
+   * The count in the dialog and the ids actually touched are the same list: the caller passes the
+   * ids it already filtered by visibility and selectability, so a task that started running in the
+   * meantime is rejected by the server rather than silently skipped.
+   */
+  const handleBatchAction = (
+    action: BatchAction,
+    ids: string[],
+    hooks: { signal: AbortSignal; onProgress: (completed: number, total: number) => void },
+  ): Promise<void> =>
+    new Promise((resolve) => {
+      const copy = batchConfirmCopy(action, ids.length);
+      setConfirm({
+        title: copy.title,
+        description: copy.content,
+        confirmLabel: copy.okLabel,
+        action: async () => {
+          setConfirm(null);
+          if (ids.length === 0) {
+            resolve();
+            return;
+          }
+          try {
+            const result = await runBatchOperation({
+              action,
+              sessions: ids.map((id) => ({ id })),
+              signal: hooks.signal,
+              onProgress: hooks.onProgress,
+              worker: async (session) => {
+                const res = await api.batchSessions(action, [session.id]);
+                const row = res.results[0];
+                return { success: Boolean(row?.success) };
+              },
+            });
+            const toast = summarizeBatch(result, hooks.signal.aborted);
+            // `warning` (partial success) has no dedicated toast tone; it reads as an error
+            // because the user has tasks that did NOT get archived or deleted.
+            const tone: ToastTone =
+              toast.tone === 'success' ? 'success' : toast.tone === 'info' ? 'info' : 'error';
+            pushToast(toast.message, tone);
+          } catch (error) {
+            pushToast(errorMessage(error), 'error');
+          } finally {
+            resolve();
+          }
+        },
+      });
+    });
+
+  const archivedCount = useMemo(
+    () => state?.sessions.filter((session) => Boolean(session.archivedAt)).length ?? 0,
+    [state?.sessions],
+  );
+
+  /** Restore or permanently delete one archived task. */
+  const handleRestoreSession = async (session: Session) => {
+    try {
+      const res = await api.updateSession(session.id, { archived: false });
+      setState((prev) =>
+        prev ? applyEvent(prev, { type: 'session:updated', session: res.session, harnessChanged: false, contextMigrated: false }) : prev,
+      );
+      pushToast('任务已恢复', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    }
+  };
+
+  const handleDeleteArchived = (session: Session) => {
     setConfirm({
-      title: '删除会话',
-      description: `将删除会话「${session.title}」及其全部 ${session.messages.length} 条消息记录。若会话正在运行，会先停止内核进程。`,
-      confirmLabel: '删除会话',
+      title: '永久删除任务',
+      description: `将永久删除「${session.title}」及其全部对话记录，此操作无法恢复。`,
+      confirmLabel: '永久删除',
       action: async () => {
         try {
           await api.deleteSession(session.id);
-          if (activeSessionId === session.id) setActiveSessionId(null);
-          pushToast('会话已删除', 'success');
+          pushToast('任务已删除', 'success');
         } catch (error) {
           pushToast(errorMessage(error), 'error');
         } finally {
@@ -372,6 +906,145 @@ export default function App() {
         }
       },
     });
+  };
+
+  // ---------- sessions ----------
+  /**
+   * Three-layer delete confirmation (docs §6.6).
+   *
+   * A worktree task must not reuse the normal copy, or the user believes they are only removing a
+   * record while uncommitted code is on the line. The cleanup checkbox defaults to *unchecked*.
+   */
+  const requestDeleteSession = (session: Session) => {
+    const copy = deleteDialogCopy(session);
+    const worktree = session.worktree;
+
+    if (!worktree?.worktreePath) {
+      setConfirm({
+        title: copy.title,
+        description: copy.description,
+        confirmLabel: copy.confirmLabel,
+        action: async () => {
+          try {
+            await api.deleteSession(session.id);
+            if (activeSessionId === session.id) setActiveSessionId(null);
+            pushToast('会话已删除', 'success');
+          } catch (error) {
+            pushToast(errorMessage(error), 'error');
+          } finally {
+            setConfirm(null);
+          }
+        },
+      });
+      return;
+    }
+
+    // Probe uncommitted changes before rendering the dialog so the warning is already there.
+    setConfirm({
+      title: copy.title,
+      description: '正在读取 Worktree 状态…',
+      confirmLabel: copy.confirmLabel,
+      disabled: true,
+      action: async () => {},
+    });
+
+    void api
+      .getWorktreeStatus(worktree.worktreePath)
+      .then((status) => {
+        const cleanupState = { checked: copy.cleanupDefault, status };
+        const renderExtra = (state: { checked: boolean; status: WorktreeStatus }) => (
+          <div className="wt-delete-extra">
+            <label className="wt-delete-check">
+              <input
+                type="checkbox"
+                checked={state.checked}
+                onChange={(event) => {
+                  cleanupState.checked = event.target.checked;
+                  // Re-render the dialog with the new state (the checkbox owns no component state).
+                  setConfirm((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          extra: renderExtra({ ...cleanupState, checked: event.target.checked }),
+                        }
+                      : prev,
+                  );
+                }}
+              />
+              <span>{copy.cleanupLabel}</span>
+            </label>
+            {state.checked && worktreeDirtyWarning(state.status) ? (
+              <div className="wt-delete-warn" role="alert">
+                <strong>{worktreeDirtyWarning(state.status)}</strong>
+                <p>{worktreeDirtyDetail(state.status)}</p>
+              </div>
+            ) : null}
+          </div>
+        );
+
+        setConfirm({
+          title: copy.title,
+          description: copy.description,
+          confirmLabel: copy.confirmLabel,
+          extra: renderExtra(cleanupState),
+          action: async () => {
+            const deleteWorktree = cleanupState.checked;
+            try {
+              const res = await api.deleteSession(session.id, { deleteWorktree });
+              if (activeSessionId === session.id) setActiveSessionId(null);
+              if (deleteWorktree && res.worktreeError) {
+                // The record is already gone; the files are not. Say exactly that.
+                pushToast(WORKTREE_CLEANUP_FAILED_TOAST, 'error');
+              } else if (deleteWorktree) {
+                pushToast('任务与 Worktree 已删除', 'success');
+              } else {
+                pushToast('任务已删除，Worktree 文件已保留在磁盘上', 'success');
+              }
+            } catch (error) {
+              pushToast(errorMessage(error), 'error');
+            } finally {
+              setConfirm(null);
+            }
+          },
+        });
+      })
+      .catch(() => {
+        // A failed probe must not block deletion: fall back to the plain copy with no warning.
+        const cleanupState = { checked: copy.cleanupDefault, status: null as WorktreeStatus | null };
+        setConfirm({
+          title: copy.title,
+          description: copy.description,
+          confirmLabel: copy.confirmLabel,
+          extra: (
+            <div className="wt-delete-extra">
+              <label className="wt-delete-check">
+                <input
+                  type="checkbox"
+                  checked={cleanupState.checked}
+                  onChange={(event) => {
+                    cleanupState.checked = event.target.checked;
+                    setConfirm((prev) => (prev ? { ...prev, extra: prev.extra } : prev));
+                  }}
+                />
+                <span>{copy.cleanupLabel}</span>
+              </label>
+            </div>
+          ),
+          action: async () => {
+            const deleteWorktree = cleanupState.checked;
+            try {
+              const res = await api.deleteSession(session.id, { deleteWorktree });
+              if (activeSessionId === session.id) setActiveSessionId(null);
+              if (deleteWorktree && res.worktreeError) pushToast(WORKTREE_CLEANUP_FAILED_TOAST, 'error');
+              else pushToast(deleteWorktree ? '任务与 Worktree 已删除' : '任务已删除，Worktree 文件已保留在磁盘上', 'success');
+            } catch (error) {
+              pushToast(errorMessage(error), 'error');
+            } finally {
+              setConfirm(null);
+            }
+          },
+        });
+      });
   };
 
   // ---------- kernel / model configuration ----------
@@ -473,13 +1146,25 @@ export default function App() {
     const current = draft;
     if (!current) return;
     let createdId: string | null = null;
+    const wantsWorktree = current.worktree.enabled && Boolean(draftRepoCwd);
     try {
+      if (wantsWorktree) setWorktreeCreating(true);
       const created = await api.createSession({
         projectId: current.projectId,
         harnessId: current.harnessId,
         model: current.model || null,
+        // The server creates the checkout inside this request, so a failed send never leaves an
+        // orphan directory. A failed *worktree* falls back to a normal task and reports why.
+        worktree: wantsWorktree
+          ? { enabled: true, baseBranch: current.worktree.baseBranch }
+          : undefined,
       });
       createdId = created.session.id;
+      if (wantsWorktree && created.worktreeError) {
+        pushToast(`${WORKTREE_FALLBACK_TOAST}（${created.worktreeError}）`, 'error');
+      } else if (created.worktreeCreated) {
+        pushToast(`已创建独立工作区：${created.session.worktree?.taskBranch || 'worktree'}`, 'success');
+      }
       setState((prev) => (prev ? applyEvent(prev, { type: 'session:created', session: created.session }) : prev));
       setDraft((prev) => (prev === current ? null : prev));
       setActiveSessionId(created.session.id);
@@ -487,10 +1172,16 @@ export default function App() {
     } catch (error) {
       if (createdId) {
         pushToast(`会话已创建，但发送失败：${errorMessage(error)}`, 'error');
+      } else if (isMaxSessionsError(errorMessage(error))) {
+        // The server refused before creating anything, so this is not an error toast: WorkBuddy
+        // shows a dialog that names the way out (docs §3.15).
+        setMaxSessionsOpen(true);
       } else {
         pushToast(errorMessage(error), 'error');
       }
       throw error;
+    } finally {
+      setWorktreeCreating(false);
     }
   };
 
@@ -588,21 +1279,38 @@ export default function App() {
         onSelectSession={handleSelectSession}
         onSelectDraft={handleSelectDraft}
         onNewSession={handleNewSession}
-        onNewProject={() => setNewProjectOpen(true)}
+        onNewProject={() => setGroupEditor({ project: null })}
+        onOpenSearch={() => setSearchOpen(true)}
+        filter={taskFilter}
+        onFilterChange={setTaskFilter}
+        archivedCount={archivedCount}
+        onOpenArchived={() => setArchivedOpen(true)}
+        onBatchAction={handleBatchAction}
         onOpenKernelManager={() => setKernelManagerOpen(true)}
         onRenameProject={(project) => setRenameProject(project)}
+        onEditProject={(project) => setGroupEditor({ project })}
         onDeleteProject={requestDeleteProject}
         onCopyPath={(project) => void handleCopyPath(project)}
         onDeleteSession={requestDeleteSession}
+        onMoveSession={(session) => setMoveSession(session)}
+        onTogglePinProject={(project) => void handleTogglePinProject(project)}
+        onTogglePinSession={(session) => void handleTogglePinSession(session)}
+        onSetGroupSortMode={(mode) => void handleSetGroupSortMode(mode)}
+        onSetHideOtherInRecent={(hidden) => void handleSetHideOtherInRecent(hidden)}
+        onSetSectionOrder={(order) => void handleSetSectionOrder(order)}
+        onMarkSessionRead={handleMarkSessionRead}
+        revealTick={revealTick}
+        onSeeFailure={handleSeeFailure}
+        onDrop={(payload, target, ctx) => void handleSidebarDrop(payload, target, ctx)}
       />
       {sidebarOpen ? <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} aria-hidden="true" /> : null}
 
       <div className={`workspace ${panelVisible && panelMax ? 'panel-max' : ''}`}>
-        {activeSession && activeProject ? (
+        {activeSession && chatProject ? (
           <ChatPanel
             key={`session:${activeSession.id}`}
             mode="session"
-            project={activeProject}
+            project={chatProject}
             session={activeSession}
             harnesses={state.harnesses}
             running={Boolean(state.activeRuns[activeSession.id])}
@@ -631,12 +1339,40 @@ export default function App() {
             onSend={sendDraft}
             onStop={() => {}}
             onProbe={handleProbe}
+            worktree={
+              draftRepoCwd
+                ? {
+                    cwd: draftRepoCwd,
+                    enabled: draft.worktree.enabled,
+                    baseBranch: draft.worktree.baseBranch,
+                    currentBranch: worktreeProbe?.cwd === draftRepoCwd ? worktreeProbe.currentBranch : null,
+                    blockReason: worktreeBlockReason({
+                      isGit: worktreeProbe?.cwd === draftRepoCwd ? worktreeProbe.isGit : true,
+                      count: worktreeProbe?.count ?? 0,
+                      limit: worktreeProbe?.limit ?? worktreeLimit,
+                    }),
+                    onToggle: (enabled) =>
+                      setDraft((prev) => (prev ? { ...prev, worktree: { ...prev.worktree, enabled } } : prev)),
+                    onSelectBranch: (branch) =>
+                      setDraft((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              // Picking a base branch is the intent to use a worktree.
+                              worktree: { enabled: true, baseBranch: branch },
+                            }
+                          : prev,
+                      ),
+                  }
+                : null
+            }
+            worktreeCreating={worktreeCreating}
           />
         ) : (
           <WelcomeView
             state={state}
             onOpenSidebar={() => setSidebarOpen(true)}
-            onNewProject={() => setNewProjectOpen(true)}
+            onNewProject={() => setGroupEditor({ project: null })}
             onSelectSession={handleSelectSession}
             onOpenKernelManager={() => setKernelManagerOpen(true)}
           />
@@ -670,13 +1406,6 @@ export default function App() {
         ) : null}
       </div>
 
-      <NewProjectModal
-        open={newProjectOpen}
-        onClose={() => setNewProjectOpen(false)}
-        workspaceRoot={state.app.workspaceRoot}
-        existingCount={state.projects.length}
-        onCreate={handleCreateProject}
-      />
       <KernelManagerModal
         open={kernelManagerOpen}
         onClose={() => setKernelManagerOpen(false)}
@@ -691,16 +1420,76 @@ export default function App() {
         onClose={() => setRenameProject(null)}
         onRename={handleRenameProject}
       />
+      <GroupEditorModal
+        open={Boolean(groupEditor)}
+        project={groupEditor?.project ?? null}
+        projects={state?.projects ?? []}
+        workspaceRoot={state?.app.workspaceRoot ?? ''}
+        onClose={() => {
+          setGroupEditor(null);
+          setPendingMoveSessionId(null);
+        }}
+        onCreate={handleCreateGroup}
+        onSave={handleSaveGroup}
+        onValidate={async (id) => (await api.validateProjectFolders(id)).folders}
+      />
+      <MoveToGroupModal
+        open={Boolean(moveSession)}
+        session={moveSession}
+        projects={state?.projects ?? []}
+        sessions={state?.sessions ?? []}
+        onClose={() => setMoveSession(null)}
+        onMove={handleMoveSession}
+        onCreateNew={() => {
+          setPendingMoveSessionId(moveSession?.id ?? null);
+          setGroupEditor({ project: null });
+        }}
+      />
+      <TaskSearchModal
+        open={searchOpen}
+        sessions={state?.sessions ?? []}
+        projects={state?.projects ?? []}
+        activeRuns={state?.activeRuns ?? {}}
+        onClose={() => setSearchOpen(false)}
+        onOpen={handleOpenSearchHit}
+      />
+      <ArchivedTasksModal
+        open={archivedOpen}
+        sessions={state?.sessions ?? []}
+        projects={state?.projects ?? []}
+        onClose={() => setArchivedOpen(false)}
+        onRestore={(session) => void handleRestoreSession(session)}
+        onDelete={handleDeleteArchived}
+      />
+      <MaxSessionsDialog open={maxSessionsOpen} onClose={() => setMaxSessionsOpen(false)} />
       <ConfirmDialog
         open={Boolean(confirm)}
         title={confirm?.title || ''}
         description={confirm?.description || ''}
         confirmLabel={confirm?.confirmLabel || '确认'}
+        extra={confirm?.extra}
+        disabled={confirm?.disabled}
         onClose={() => setConfirm(null)}
         onConfirm={async () => {
           if (confirm) await confirm.action();
         }}
       />
+
+      {/* Explains why a group drag did nothing; a silent refusal reads as a broken drag. */}
+      {sortGuideOpen ? (
+        <div className="sort-guide" role="dialog" aria-label="切换为手动排序">
+          <div className="sort-guide-title">想拖动分组调整顺序？</div>
+          <p className="sort-guide-desc">当前按更新时间排序。切换为「手动排序」后，即可拖动分组调整顺序。</p>
+          <div className="sort-guide-actions">
+            <button type="button" className="btn-secondary" onClick={() => setSortGuideOpen(false)}>
+              暂不切换
+            </button>
+            <button type="button" className="btn-primary" onClick={() => void applySortGuide()}>
+              切换为手动排序
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className="toast-stack" aria-live="polite">
         {toasts.map((toast) => (

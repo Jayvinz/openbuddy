@@ -11,6 +11,8 @@
 ## 功能
 
 - **WorkBuddy 风格主界面**：左侧按项目分组的会话列表、右侧对话主面板；每个项目右侧的 **`+`** 一步开始新会话（先进入草稿，首次发送才落盘，不产生空会话）。
+- **分组 / 任务管理（对齐 WorkBuddy）**：置顶 / 最近 / 分组三分区、分组编辑器（1~16 个关联文件夹 + 主要文件夹 + 失效徽标）、移除分组默认保留任务、移动到分组、拖拽（任务 ↔ 分组 / 最近 / 置顶，分组手动排序）、`Ctrl+K` 搜索、状态 / 时间筛选、批量归档 / 删除与「已归档的任务」、折叠分组头的状态小旗标、任务悬停卡、分区顺序拖拽、会话数量上限提示。规格、验收记录与有意偏离见 [`docs/PROJECT_GROUP_ALIGNMENT.md`](docs/PROJECT_GROUP_ALIGNMENT.md)。
+- **Worktree 独立工作区**：分组内 `+` 新建任务时可开启「使用 Worktree」并选择基线分支，发送时创建 `workbuddy/<slug>-<8位hex>` 分支与独立目录；失败自动回退为普通任务，任务仍归属原分组；删除时可选择同时清理分支与文件（默认不清理），有未提交改动会红字警告。
 - **可替换执行内核**：统一的 Harness Adapter 接口屏蔽各 CLI 在命令参数、事件格式、会话续聊上的差异。新增内核只需在 `server/harnesses/` 加一个适配器文件。
 - **内核实时探测**：真实执行 `--version` / `login status`，区分「未安装 / 未登录 / 拒绝访问 / 就绪」；不可用内核在界面中禁用并展示原因。
 - **会话中途切换内核**：转录保留、每条助手消息记录原内核；下一轮自动携带此前的有界对话摘要，顶栏有「上下文待迁移」提示。
@@ -68,6 +70,8 @@ npm run dev
 | `HOST` | `127.0.0.1` | 监听地址；**除非你清楚风险，否则不要改成 `0.0.0.0`**（MVP 无鉴权） |
 | `OPENBUDDY_DATA_DIR` | `<repo>/data` | 数据目录（`openbuddy.json` 所在位置） |
 | `OPENBUDDY_CLAUDE_BIN` | 空 | 指定 Claude Code 可执行文件路径（优先于 `claude` 命令）；用于 PATH 上的 `claude` 不可用或想固定版本时 |
+| `OPENBUDDY_MAX_SESSIONS` | `500` | 活跃任务数上限（达到后创建任务返回 409 并弹窗提示）；仅接受正整数，用于验证时调低 |
+| `OPENBUDDY_GIT_TIMEOUT_SCALE` | `1` | 放大 git 探测 / worktree 操作的超时倍数（默认 1；测试与慢盘环境可调高） |
 
 重置本地数据：停止服务后删除 `data/openbuddy.json` 即可（不会删除任何项目目录里的文件）。
 
@@ -90,17 +94,24 @@ openbuddy/
 ├─ server/                 Node.js 本地服务（Express + SSE）
 │  ├─ app.js               REST / SSE / 静态资源组装
 │  ├─ runs.js              RunManager：并发保护、流式聚合、上下文迁移
-│  ├─ store.js             JSON 存储（原子写、节流落盘、损坏备份；临时会话不持久化）
+│  ├─ store.js             JSON 存储（v2 迁移与备份、原子写、节流落盘、损坏备份；临时会话不持久化）
+│  ├─ schema.js            v2 状态模型：分组 / 文件夹 / 置顶 / 状态 / 会话数量上限常量
+│  ├─ worktree.js          Worktree：探测 / 分支列表 / 创建（含回滚）/ 删除 / 状态
 │  ├─ workspace.js         右侧面板只读工作区接口：目录 / 文件 / 图片 / git 变更 / 产物
 │  └─ harnesses/           omp / claude / opencode / codex / mock 适配器与注册表
 ├─ web/                    React 18 + TypeScript + Vite 前端
 │  └─ src/
 │     ├─ App.tsx           全局状态、SSE 订阅、操作回调
 │     ├─ events.ts         SSE 事件纯函数归约（幂等）
+│     ├─ sidebar-*.ts      侧栏规则纯函数：分区选择器 / 拖拽判定 / 搜索 / 筛选 / 批量 / 旗标 / 分区顺序
+│     ├─ group-rules.ts    分组名称与移除文案规则（与 server/schema.js 同源）
+│     ├─ worktree-rules.ts Worktree 芯片、删除确认与未提交改动文案
 │     ├─ components/       Sidebar / ChatPanel / Topbar / MessageList / Composer / RightPanel / Modals …
 │     └─ styles.css        设计令牌与全部样式（含响应式）
-├─ tests/                  node:test：解析器单测 + API/SSE 端到端测试
+├─ tests/                  node:test：解析器单测 + 存储 / 侧栏规则 / Worktree / API-SSE 端到端测试
+│  └─ manual/              真实浏览器验证脚本（Playwright；不随 npm test 运行，见该目录 README）
 ├─ docs/DESIGN.md          完整设计方案（架构、协议、数据模型、安全、路线图）
+├─ docs/PROJECT_GROUP_ALIGNMENT.md  分组 / 任务管理对齐规格、验收记录与有意偏离
 ├─ docs/screenshots/       界面截图（README / 设计文档引用）
 ├─ CONTRIBUTING.md         贡献指南（重点：如何接入新的内核适配器）
 ├─ CHANGELOG.md            版本变更记录
@@ -115,7 +126,7 @@ openbuddy/
 | `npm run dev` | 同时启动后端（4826）与 Vite 前端（5173） |
 | `npm run build` | `tsc --noEmit` 类型检查 + 构建 `web/dist` |
 | `npm start` | 以生产构建启动（单端口 4826，同时提供 API 与前端） |
-| `npm test` | 运行全部后端与解析器测试（10 项） |
+| `npm test` | 运行全部后端与解析器测试（209 项） |
 
 ## 如何接入新的内核
 
@@ -134,6 +145,10 @@ npm test
 
 - `tests/parsers.test.js`：OMP / opencode / Claude Code / Codex 四种事件流解析器、上下文迁移摘要、标题生成。
 - `tests/api.test.js`：启动真实 HTTP + SSE 服务，使用隔离的数据目录，覆盖项目创建、草稿等价流程（创建会话 → 发消息）、流式事件、内核切换与上下文迁移、并发保护、停止、持久化、级联删除；以及右侧面板接口——目录浏览、Markdown / 代码 / 图片 / 二进制预览、图片 raw 输出、路径越界防护、git 变更、产物集合、临时会话创建与重启清理。
+- `tests/store.migration.test.js`：v1 → v2 无损迁移、备份与只读降级、移除分组两种语义、移动分组不改 `cwd`。
+- `tests/sidebar.*.test.js`：三分区选择器、拖拽判定、搜索、筛选、批量、状态旗标、分区顺序（均为纯函数单测）。
+- `tests/worktree*.test.js` / `tests/group.editor.test.js` / `tests/session.status.test.js` / `tests/task.hover-card.test.js` / `tests/max-sessions.test.js` / `tests/events.*.test.js`：Worktree 创建 / 回滚 / 删除、分组编辑器与移动、任务状态生命周期、悬停卡、上限文案、SSE 归约白名单审计。
+- `tests/manual/`：真实 Chromium 手动验证脚本（需先 `npm run build` 并安装 `playwright`），对应 `docs/PROJECT_GROUP_ALIGNMENT.md` §10 的验收项。
 
 > 自动化测试使用 Mock 内核以保证确定性；真实 OMP 内核已在开发机上完成端到端人工联调（见设计文档 §11）。
 

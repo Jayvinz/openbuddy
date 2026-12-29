@@ -350,11 +350,14 @@ function NewTabView({
 function FolderView({
   project,
   tab,
+  sessionId,
   onUpdateTab,
   onOpenFile,
 }: {
   project: Project;
   tab: PanelTab;
+  /** Worktree tasks are rooted at their own checkout (docs §6.7). */
+  sessionId: string;
   onUpdateTab: (patch: Partial<PanelTab>) => void;
   onOpenFile: (path: string) => void;
 }) {
@@ -369,7 +372,7 @@ function FolderView({
     setLoading(true);
     setError(null);
     api
-      .getProjectTree(project.id, dir)
+      .getProjectTree(project.id, dir, sessionId)
       .then((res) => {
         if (!cancelled) setData(res);
       })
@@ -382,7 +385,7 @@ function FolderView({
     return () => {
       cancelled = true;
     };
-  }, [project.id, dir, tick]);
+  }, [project.id, dir, sessionId, tick]);
 
   const segments = dir ? dir.split('/') : [];
   const crumbs = [
@@ -481,7 +484,15 @@ function FolderView({
    Changes view (git status)
    ========================================================================== */
 
-function ChangesView({ project, onOpenFile }: { project: Project; onOpenFile: (path: string) => void }) {
+function ChangesView({
+  project,
+  sessionId,
+  onOpenFile,
+}: {
+  project: Project;
+  sessionId: string;
+  onOpenFile: (path: string) => void;
+}) {
   const [data, setData] = useState<ChangeSet | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -491,7 +502,7 @@ function ChangesView({ project, onOpenFile }: { project: Project; onOpenFile: (p
     let cancelled = false;
     setLoading(true);
     api
-      .getProjectChanges(project.id)
+      .getProjectChanges(project.id, sessionId)
       .then((res) => {
         if (cancelled) return;
         setData(res);
@@ -506,7 +517,7 @@ function ChangesView({ project, onOpenFile }: { project: Project; onOpenFile: (p
     return () => {
       cancelled = true;
     };
-  }, [project.id, tick]);
+  }, [project.id, sessionId, tick]);
 
   return (
     <div className="rp-view">
@@ -577,7 +588,7 @@ function ChangesView({ project, onOpenFile }: { project: Project; onOpenFile: (p
    File preview view
    ========================================================================== */
 
-function FileView({ project, tab }: { project: Project; tab: PanelTab }) {
+function FileView({ project, tab, sessionId }: { project: Project; tab: PanelTab; sessionId: string }) {
   const filePath = tab.target || '';
   const [file, setFile] = useState<ProjectFile | null>(null);
   const [loading, setLoading] = useState(true);
@@ -590,7 +601,7 @@ function FileView({ project, tab }: { project: Project; tab: PanelTab }) {
     setLoading(true);
     setError(null);
     api
-      .readProjectFile(project.id, filePath)
+      .readProjectFile(project.id, filePath, sessionId)
       .then((res) => {
         if (!cancelled) setFile(res.file);
       })
@@ -606,7 +617,7 @@ function FileView({ project, tab }: { project: Project; tab: PanelTab }) {
     return () => {
       cancelled = true;
     };
-  }, [project.id, filePath, tick]);
+  }, [project.id, filePath, sessionId, tick]);
 
   useEffect(() => {
     if (!copied) return;
@@ -1034,6 +1045,12 @@ export function RightPanel({
     if (activeTab) onUpdateTab(activeTab.id, patch);
   };
 
+  /**
+   * Root session for the workspace views. A worktree task's files live in its own checkout, so the
+   * panel asks the server for that root instead of the group's primary folder.
+   */
+  const sessionId = session?.id || '';
+
   let body = (
     <EmptyState icon={SquareArrowOutUpRight} title="没有打开的标签页" text="点击上方的 + 新建一个标签页。" />
   );
@@ -1051,13 +1068,21 @@ export function RightPanel({
         );
         break;
       case 'folder':
-        body = <FolderView project={project} tab={activeTab} onUpdateTab={updateActive} onOpenFile={onOpenFile} />;
+        body = (
+          <FolderView
+            project={project}
+            tab={activeTab}
+            sessionId={sessionId}
+            onUpdateTab={updateActive}
+            onOpenFile={onOpenFile}
+          />
+        );
         break;
       case 'changes':
-        body = <ChangesView project={project} onOpenFile={onOpenFile} />;
+        body = <ChangesView project={project} sessionId={sessionId} onOpenFile={onOpenFile} />;
         break;
       case 'file':
-        body = <FileView project={project} tab={activeTab} />;
+        body = <FileView project={project} tab={activeTab} sessionId={sessionId} />;
         break;
       case 'browser':
         body = <BrowserView tab={activeTab} onUpdateTab={updateActive} />;
