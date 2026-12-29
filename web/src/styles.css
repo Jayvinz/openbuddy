@@ -5735,8 +5735,8 @@ body.rp-resizing {
   font-weight: 550;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 10px;
+  gap: 6px;
+  padding: 0 8px;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
@@ -5747,15 +5747,38 @@ body.rp-resizing {
   color: var(--ink-2);
 }
 
+/* The label is a single line that truncates rather than wraps. The row also holds three 34px
+   icon buttons, and on the default 296px sidebar the leftover width is ~147px — not enough for
+   the full label plus the shortcut hint to coexist comfortably. Wrapping used to turn the button
+   into two-line text (see the `Ctrl K` badge stacking under `搜索任务`). */
+.sidebar-search-btn > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sidebar-search-kbd {
+  flex: none;
   margin-left: auto;
   font-family: var(--font-mono);
   font-size: 10px;
-  padding: 2px 5px;
+  padding: 2px 4px;
   border-radius: 5px;
   border: 1px solid var(--line-strong);
   background: var(--surface-muted);
   color: var(--ink-4);
+  white-space: nowrap;
+}
+
+/* Below this the hint is the first thing to go: it is discoverability, not function — Ctrl+K
+   still works. Hiding it frees ~46px so the label stays whole on very narrow drawers.
+   Threshold: the row needs 258px for the icon buttons (3×34 + 3 gaps) plus a 138px search
+   button that fits icon + full label + hint; measured from the rendered widths. */
+@container sidebar-tools (max-width: 258px) {
+  .sidebar-search-kbd {
+    display: none;
+  }
 }
 
 /* The search overlay sits above other modals: it is a palette, opened deliberately. */
@@ -6392,12 +6415,18 @@ body.rp-resizing {
 .sidebar-tools {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin: 0 14px 8px;
+  /* The popover anchors to the row, not to its 34px trigger: a 208px menu right-aligned to the
+     trigger overflows the sidebar's left edge once the search button is no longer full width. */
+  position: relative;
+  /* Lets the search button react to the row's own width (the label/hint pair is the only
+     flexible part of the row). */
+  container-type: inline-size;
+  container-name: sidebar-tools;
 }
 
 .sidebar-filter-anchor {
-  position: relative;
   flex: none;
 }
 
